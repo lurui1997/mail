@@ -21,8 +21,8 @@ export global AccountDiscovery {
     // and for a JMAP server also "dns", the domain's DNS records, or
     // "website", the domain's well-known address.
     in property <string> source;
-    // For "mail-host", that provider's domain, and for "dns", the server's
-    // domain when it's outside the address's.
+    // For "mail-host", that provider's domain, and for a JMAP server the
+    // domain of the address found.
     in property <string> mail-host;
     // The person pressed one of the form's protocol buttons, so the form
     // neither changes the protocol nor offers another one.
@@ -32,7 +32,8 @@ export global AccountDiscovery {
     // Whether the lookup is about the one address of a JMAP server.
     in property <bool> jmap;
     // False when the settings came over plain HTTP, which can be altered on
-    // the way, so the person confirms them before connecting.
+    // the way, or lead to a JMAP server of another domain, so the person
+    // confirms them before connecting.
     in property <bool> trusted: true;
     in-out property <bool> confirmed: false;
     // Whether the server found has answered. One that isn't trusted is asked
@@ -63,11 +64,10 @@ export component AccountDiscoveryNotice inherits VerticalLayout {
     // What the lookup found of a JMAP server, which has one address.
     pure function jmap-text() -> string {
         return AccountDiscovery.state == "none" ? @tr("No JMAP server was found for {}. Your provider's help pages give its address.", AccountDiscovery.domain)
-            : AccountDiscovery.source == "mail-host" ? @tr("{0}'s mail goes to servers at {1}, so this is {1}'s server. DNS answers can be forged, so check the address before connecting.", AccountDiscovery.domain, AccountDiscovery.mail-host)
-            : AccountDiscovery.source == "dns" && !AccountDiscovery.trusted ? @tr("{0}'s DNS records point to a server at {1}. DNS answers can be forged, so check the address before connecting.", AccountDiscovery.domain, AccountDiscovery.mail-host)
-            : !AccountDiscovery.trusted && AccountDiscovery.source != "website" ? @tr("This server address for {} came over an unencrypted connection and could have been changed on the way. Check it before connecting.", AccountDiscovery.domain)
+            : !AccountDiscovery.trusted ? @tr("This JMAP server is at {1}, not at {0}. Check the address before connecting.", AccountDiscovery.domain, AccountDiscovery.mail-host)
             : AccountDiscovery.source == "database" ? @tr("The server address for {} is filled in from the public provider database. Check it before connecting.", AccountDiscovery.domain)
-            : AccountDiscovery.source == "dns" ? @tr("The server address is filled in from {}'s DNS records.", AccountDiscovery.domain)
+            // A provider's file is found through the domain's MX record.
+            : AccountDiscovery.source == "dns" || AccountDiscovery.source == "mail-host" ? @tr("The server address is filled in from {}'s DNS records.", AccountDiscovery.domain)
             : AccountDiscovery.source == "website" ? @tr("The server address is filled in from {}'s website.", AccountDiscovery.domain)
             : @tr("The server address is filled in from {}'s own configuration.", AccountDiscovery.domain);
     }

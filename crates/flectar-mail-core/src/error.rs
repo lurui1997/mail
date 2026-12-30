@@ -42,11 +42,11 @@ pub enum CoreError {
     /// it to a change that meets another one.
     #[error("jmap error: {0}")]
     JmapRefused(String),
-    /// The domain of a new account's address leads to a JMAP server of
-    /// another domain, at this address. Nobody has signed in there: the
-    /// person confirms the server first.
+    /// The domain of a new account's address leads to this JMAP server of
+    /// another domain. Nobody has signed in there: the person confirms the
+    /// server first.
     #[error("jmap error: the domain leads to a server of another domain")]
-    JmapElsewhere(String),
+    JmapElsewhere(Box<crate::accounts::autoconfig::JmapDiscovery>),
     #[error("pop3 error: {0}")]
     Pop3(String),
     /// Exchange Web Services turned a request down or answered in a way

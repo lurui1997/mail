@@ -103,6 +103,7 @@ fn file(source: Source, trusted: bool, jmap: &str) -> Option<Discovery> {
         jmap: Some(DavServer {
             url: jmap.into(),
             username: Some("ada".into()),
+            personal: false,
         }),
         caldav: None,
         carddav: None,
@@ -123,7 +124,7 @@ async fn the_file_comes_before_dns_and_dns_before_the_website() {
     );
     let found = all.find(config.clone()).await.unwrap();
     assert_eq!(found.url, "https://file.example.com");
-    assert_eq!(found.username.as_deref(), Some("ada"));
+    assert_eq!(found.username, Some("ada".into()));
     assert_eq!(found.source, DavSource::Config(Source::Provider));
     // The file may come last, and is still the one that counts.
     let slow = async {
@@ -137,7 +138,7 @@ async fn the_file_comes_before_dns_and_dns_before_the_website() {
     assert_eq!(found.url, "https://dns.example.com");
     assert_eq!(found.source, DavSource::Dns);
     assert!(found.trusted && found.checked, "a server in the domain");
-    assert_eq!(found.host, None);
+    assert_eq!(found.host, "example.com");
 
     let found = Servers::default().jmap(WEBSITE).find(None).await.unwrap();
     assert_eq!(found.url, "https://example.com");
@@ -195,7 +196,7 @@ async fn a_server_outside_the_domain_is_asked_only_once_confirmed() {
         .jmap("https://jmap.hoster.co.uk/.well-known/jmap");
     let found = servers.find(None).await.unwrap();
     assert_eq!(found.url, "https://jmap.hoster.co.uk");
-    assert_eq!(found.host.as_deref(), Some("hoster.co.uk"));
+    assert_eq!(found.host, "hoster.co.uk");
     assert!(!found.trusted && !found.checked);
     let asked = servers.asked();
     assert!(!asked.iter().any(|url| url.contains("hoster")), "{asked:?}");
@@ -206,7 +207,11 @@ async fn a_server_outside_the_domain_is_asked_only_once_confirmed() {
     let page = Servers::default();
     assert_eq!(check_jmap_with(&found, &page.questions()).await, None);
 
-    // The same for a file that could have been changed on the way.
+    // The same for a file that could have been changed on the way. A server
+    // in the domain proves itself, however the file came.
+    let inside = Servers::default().jmap("https://jmap.example.com/.well-known/jmap");
+    let config = file(Source::Provider, false, "https://jmap.example.com");
+    assert!(inside.find(config).await.unwrap().trusted);
     for source in [Source::Provider, Source::MailHost] {
         let servers = Servers::default();
         let config = file(source, false, "https://jmap.hoster.example/session");
@@ -231,7 +236,8 @@ async fn a_redirect_shows_the_host_that_takes_the_password() {
         .jmap("https://api.hoster.example/session");
     let found = servers.find(None).await.unwrap();
     assert_eq!(found.url, "https://api.hoster.example");
-    assert!(found.trusted);
+    assert_eq!(found.host, "hoster.example");
+    assert!(!found.trusted && found.checked, "another domain");
 
     // On the same host the address stays the one that was asked.
     let servers = Servers::default()
@@ -267,13 +273,119 @@ async fn a_confirmed_server_can_lead_to_another_one() {
     let found = servers.find(None).await.unwrap();
     let checked = check_jmap_with(&found, &servers.questions()).await.unwrap();
     assert_eq!(checked.url, "https://api.other.example");
-    assert_eq!(checked.host.as_deref(), Some("other.example"));
+    assert_eq!(checked.host, "other.example");
+    assert!(!checked.trusted);
     assert!(!same_server_domain(&found.url, &checked.url));
     assert!(same_server_domain(
         "https://jmap.hoster.example",
         "https://api.hoster.example:8443/mail"
     ));
     assert!(!same_server_domain("", ""));
+}
+
+/// Whichever way led there, a redirect to a server of another domain is for
+/// the person to confirm. One to the address's own domain is not.
+#[tokio::test(start_paused = true)]
+async fn every_redirect_to_another_domain_is_confirmed() {
+    let dns = &[("dns.example.com", 443)];
+    let ways = [
+        ("https://example.com", &[][..], None),
+        ("https://dns.example.com", &dns[..], None),
+        (
+            "https://file.hoster.example",
+            &[][..],
+            file(Source::Provider, true, "https://file.hoster.example"),
+        ),
+        (
+            "https://imap.hoster.example",
+            &[][..],
+            mail_file(Source::Provider, true, "imap.hoster.example"),
+        ),
+    ];
+    for (way, services, config) in ways {
+        for (target, trusted) in [
+            ("https://api.other.example", false),
+            ("https://jmap.example.com", true),
+        ] {
+            let mut servers = Servers::default().services(services);
+            let start = format!("{way}/.well-known/jmap").leak();
+            let end = format!("{target}/.well-known/jmap").leak();
+            servers = servers.answer(start, moved(end)).jmap(end);
+            let found = servers.find(config.clone()).await.unwrap();
+            assert_eq!(found.url, target, "{way}");
+            assert_eq!((found.trusted, found.checked), (trusted, true), "{way}");
+        }
+    }
+}
+
+/// DNS proves less than a server that answers, so an outside server it names
+/// is offered only when nobody else has JMAP.
+#[tokio::test(start_paused = true)]
+async fn an_unasked_server_gives_way_to_one_that_answers() {
+    let dns = Servers::default().services(&[("old.hoster.example", 443)]);
+    let config = mail_file(Source::Provider, true, "mail.example.com");
+    let found = dns.find(config.clone()).await.unwrap();
+    assert_eq!(found.url, "https://old.hoster.example");
+    assert!(!found.checked);
+
+    let mail = dns
+        .clone()
+        .jmap("https://mail.example.com/.well-known/jmap");
+    let found = mail.find(config.clone()).await.unwrap();
+    assert_eq!(found.url, "https://mail.example.com");
+    let website = dns.clone().jmap(WEBSITE);
+    assert_eq!(
+        website.find(config).await.unwrap().url,
+        "https://example.com"
+    );
+
+    // Nor does it hide a later record in the domain.
+    let both = Servers::default()
+        .services(&[("old.hoster.example", 443), ("new.example.com", 443)])
+        .jmap("https://new.example.com/.well-known/jmap");
+    let found = both.find(None).await.unwrap();
+    assert_eq!(found.url, "https://new.example.com");
+}
+
+/// The search ends after 20 seconds with what has answered by then.
+#[tokio::test(start_paused = true)]
+async fn silent_servers_hold_the_search_up_only_so_long() {
+    let silent = Servers::default()
+        .services(&[
+            ("one.example.com", 443),
+            ("two.example.com", 443),
+            ("three.example.com", 443),
+        ])
+        .answer("https://one.example.com/.well-known/jmap", None)
+        .answer("https://two.example.com/.well-known/jmap", None)
+        .answer("https://three.example.com/.well-known/jmap", None);
+    let started = Instant::now();
+    assert_eq!(silent.find(None).await, None);
+    assert_eq!(started.elapsed().as_secs(), 20);
+    let found = silent.jmap(WEBSITE).find(None).await.unwrap();
+    assert_eq!(found.source, DavSource::WellKnown);
+    assert_eq!(started.elapsed().as_secs(), 40);
+}
+
+/// A server whose address has the person's in it would learn it from the
+/// question.
+#[tokio::test(start_paused = true)]
+async fn a_server_named_after_the_person_is_not_asked() {
+    let servers = Servers::default();
+    let config = file(Source::Provider, true, "https://jmap.example.com/ada").map(|file| {
+        let jmap = file.jmap.map(|jmap| DavServer {
+            personal: true,
+            ..jmap
+        });
+        let mail = mail_file(Source::Provider, true, "ada.example.com").unwrap();
+        let imap = mail.imap.map(|imap| MailServer {
+            personal: true,
+            ..imap
+        });
+        Discovery { jmap, imap, ..file }
+    });
+    assert_eq!(servers.find(config).await, None);
+    assert_eq!(servers.asked(), [WEBSITE]);
 }
 
 /// A file can name the Session itself, which connecting finds through the
@@ -309,6 +421,7 @@ fn mail_file(source: Source, trusted: bool, host: &str) -> Option<Discovery> {
         port: 993,
         security: ConnectionSecurity::Tls,
         username: Some("ada".into()),
+        personal: false,
     };
     file(source, trusted, "").map(|file| Discovery {
         imap: Some(imap),
@@ -330,7 +443,7 @@ async fn the_mail_server_itself_is_asked_last() {
     let config = mail_file(Source::Provider, true, "mail.example.com");
     let found = servers.find(config.clone()).await.unwrap();
     assert_eq!(found.url, "https://mail.example.com");
-    assert_eq!(found.username.as_deref(), Some("ada"));
+    assert_eq!(found.username, Some("ada".into()));
     assert_eq!(found.source, DavSource::Config(Source::Provider));
     assert!(found.trusted && found.checked);
 

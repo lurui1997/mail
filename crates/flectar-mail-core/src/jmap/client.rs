@@ -1,4 +1,4 @@
-use crate::accounts::autoconfig::same_server_domain;
+use crate::accounts::autoconfig::{DavSource, JmapDiscovery};
 use crate::accounts::credentials::{self, CredentialStoreHandle, Slot};
 use crate::error::{CoreError, LimitKind, Result};
 use crate::models::{AccountConfig, clean_account_name};
@@ -991,9 +991,12 @@ pub(crate) async fn connect_from(
     let url = Url::parse(&base_url)
         .map_err(|error| CoreError::Auth(format!("invalid JMAP server address: {error}")))?;
     let (connect_base, session_url) = discover_connection_base(&url, owner).await?;
-    if !elsewhere && !same_server_domain(url.as_str(), connect_base.as_str()) {
-        let found = connect_base.as_str().trim_end_matches('/');
-        return Err(CoreError::JmapElsewhere(found.to_owned()));
+    if !elsewhere {
+        let domain = url.host_str().unwrap_or_default();
+        let found = JmapDiscovery::answered(domain, None, &connect_base, DavSource::WellKnown);
+        if !found.trusted {
+            return Err(CoreError::JmapElsewhere(Box::new(found)));
+        }
     }
     let host = connect_base.host_str().unwrap_or_default().to_owned();
     let username = if username.trim().is_empty() {
@@ -2104,9 +2107,9 @@ pub(crate) mod tests {
             assert_eq!(target_task.await.unwrap(), signs_in, "{own}");
             match connected {
                 Ok(connected) => assert_eq!(connected.base_url, source_origin),
-                Err(CoreError::JmapElsewhere(url)) => {
+                Err(CoreError::JmapElsewhere(found)) => {
                     assert!(!signs_in, "{own}");
-                    assert_eq!(url, target_origin);
+                    assert_eq!(found.url, target_origin);
                 }
                 Err(error) => panic!("{own}: {error}"),
             }

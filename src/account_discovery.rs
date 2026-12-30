@@ -21,9 +21,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// typing it doesn't start a lookup per character.
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(600);
 
-/// Counts the form's suggestions, so a lookup for an address that has since
-/// changed is dropped.
+/// Counts the form's suggestions, so the check of a server that is no longer
+/// asked about is dropped.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Counts the lookups, likewise. One goes on while the form asks about the
+/// same domain.
+static LOOKUP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct Form {
@@ -45,19 +48,32 @@ struct Form {
 #[derive(Clone, Default)]
 struct Found {
     domain: String,
+    /// The address the lookup began with.
+    address: String,
     servers: Option<Option<Discovery>>,
     jmap: Option<Option<JmapDiscovery>>,
 }
 
 impl Found {
-    /// Whether there is nothing left to look up for a form with `protocol`.
-    /// A lookup that found nothing for it runs again.
+    fn running(&self) -> bool {
+        self.servers.is_none() || self.jmap.is_none()
+    }
+
+    /// Whether a form with `protocol` needs no new lookup. One that found
+    /// nothing for it runs again.
     fn answers(&self, protocol: MailProtocol) -> bool {
-        if protocol == MailProtocol::Jmap {
-            matches!(self.jmap, Some(Some(_)))
-        } else {
-            matches!(self.servers, Some(Some(_))) && self.jmap.is_some()
-        }
+        self.running()
+            || if protocol == MailProtocol::Jmap {
+                matches!(self.jmap, Some(Some(_)))
+            } else {
+                matches!(self.servers, Some(Some(_)))
+            }
+    }
+
+    /// Whether what was found so far is right for `email` too.
+    fn fits(&self, email: &str) -> bool {
+        self.address == email.trim()
+            || !matches!(&self.servers, Some(Some(servers)) if servers.personal())
     }
 }
 
@@ -73,9 +89,7 @@ pub(super) fn install(app: &AppWindow, runtime: &tokio::runtime::Handle) {
             use_gmail_servers(&app);
         }
     });
-    discovery.on_stop(|| {
-        GENERATION.fetch_add(1, Ordering::SeqCst);
-    });
+    discovery.on_stop(drop_lookup);
     let window = app.as_weak();
     let runtime = runtime.clone();
     discovery.on_check_server(move || {
@@ -85,10 +99,17 @@ pub(super) fn install(app: &AppWindow, runtime: &tokio::runtime::Handle) {
     });
 }
 
+/// Drops the lookup or check that still runs.
+fn drop_lookup() {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    LOOKUP.fetch_add(1, Ordering::SeqCst);
+    FORM.with_borrow_mut(|form| form.found.take_if(|found| found.running()));
+}
+
 /// A pending lookup from the manual form must never redirect an app password.
 /// The Gmail shortcut uses Google's servers even on a custom Workspace domain.
 pub(super) fn use_gmail_servers(app: &AppWindow) {
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+    drop_lookup();
     fill(app, &gmail_imap_config(""), None);
 }
 
@@ -99,17 +120,19 @@ pub(super) fn suggest(
     email: &str,
     runtime: &tokio::runtime::Handle,
 ) {
-    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    GENERATION.fetch_add(1, Ordering::SeqCst);
     let notice = app.global::<AccountDiscovery>();
     notice.set_confirmed(false);
     notice.set_offers_jmap(false);
     switch_back(app, email);
     let Some(protocol) = form_protocol(app) else {
+        drop_lookup();
         notice.set_state("".into());
         return;
     };
     if !takes_suggestion(app, protocol) {
         // The person entered servers of their own.
+        drop_lookup();
         FORM.with_borrow_mut(|form| {
             *form = Form {
                 found: form.found.take(),
@@ -122,55 +145,72 @@ pub(super) fn suggest(
     if protocol != MailProtocol::Jmap
         && let Some(config) = suggested_mail_transport(configs, email, protocol)
     {
+        drop_lookup();
         fill(app, &config, None);
         notice.set_state("".into());
         return;
     }
     let Some(domain) = lookup_domain(email) else {
+        drop_lookup();
         clear(app);
         notice.set_state("".into());
         return;
     };
-    let cached = FORM.with_borrow(|form| {
+    let kept = FORM.with_borrow(|form| {
         form.found
             .clone()
-            .filter(|found| found.domain == domain && found.answers(protocol))
+            .filter(|found| found.domain == domain && found.answers(protocol) && found.fits(email))
     });
-    if let Some(found) = cached {
-        apply(app, email, &found);
-        return;
+    match kept {
+        Some(found) => apply(app, email, &found),
+        None => look_up(app, email, domain, runtime),
     }
+}
+
+/// Starts looking up the servers for `email`, an address at `domain`.
+fn look_up(app: &AppWindow, email: &str, domain: String, runtime: &tokio::runtime::Handle) {
+    let lookup = LOOKUP.fetch_add(1, Ordering::SeqCst) + 1;
     // The servers of another address don't stay while this one is looked up.
     clear(app);
+    let notice = app.global::<AccountDiscovery>();
+    notice.set_domain(domain.as_str().into());
     FORM.with_borrow_mut(|form| {
         form.found = Some(Found {
-            domain: domain.clone(),
+            domain,
+            address: email.trim().to_owned(),
             ..Found::default()
         });
     });
-    notice.set_domain(domain.as_str().into());
     notice.set_state("looking".into());
     let window = app.as_weak();
     let address = email.trim().to_owned();
+    let again = runtime.clone();
     runtime.spawn(async move {
         tokio::time::sleep(SETTLE).await;
-        if GENERATION.load(Ordering::SeqCst) != generation {
+        if LOOKUP.load(Ordering::SeqCst) != lookup {
             return;
         }
         let arrived = |put: Box<dyn FnOnce(&mut Found) + Send>| {
-            let address = address.clone();
+            let again = again.clone();
             let _ = window.upgrade_in_event_loop(move |app| {
-                if GENERATION.load(Ordering::SeqCst) == generation {
-                    arrive(&app, &address, put);
+                if LOOKUP.load(Ordering::SeqCst) != lookup {
+                    return;
+                }
+                let email = app.get_account_email();
+                if let Some(domain) = arrive(&app, &email, put) {
+                    look_up(&app, &email, domain, &again);
                 }
             });
         };
-        let jmap = autoconfig::discover_account(&address, |servers| {
-            let servers = servers.cloned();
-            arrived(Box::new(move |found| found.servers = Some(servers)));
-        })
+        autoconfig::discover_account(
+            &address,
+            |servers| {
+                let servers = servers.cloned();
+                arrived(Box::new(move |found| found.servers = Some(servers)));
+            },
+            |jmap| arrived(Box::new(move |found| found.jmap = Some(jmap))),
+        )
         .await;
-        arrived(Box::new(move |found| found.jmap = Some(jmap)));
     });
 }
 
@@ -203,23 +243,25 @@ fn switch_back(app: &AppWindow, email: &str) {
     app.set_incoming_port(standard_incoming_port(MailProtocol::Imap).into());
 }
 
-/// Keeps a result for the address looked up, and shows it if the form still
-/// waits for one. What it shows already stays as it is, apart from the offer
-/// of JMAP.
-fn arrive(app: &AppWindow, email: &str, put: impl FnOnce(&mut Found)) {
+/// Keeps a result of the lookup, and shows it if the form still waits for
+/// one. What it shows already stays as it is, apart from the offer of JMAP.
+/// Gives the domain to look up again when the result is only right for the
+/// address the lookup began with, and `email` is another one.
+fn arrive(app: &AppWindow, email: &str, put: impl FnOnce(&mut Found)) -> Option<String> {
     let found = FORM.with_borrow_mut(|form| {
         let found = form.found.as_mut()?;
         put(found);
         Some(found.clone())
-    });
-    let Some(found) = found else {
-        return;
-    };
+    })?;
+    if !found.fits(email) {
+        return Some(found.domain);
+    }
     match app.global::<AccountDiscovery>().get_state().as_str() {
         "looking" => apply(app, email, &found),
         "found" => offer_jmap(app, &found),
         _ => {}
     }
+    None
 }
 
 /// Offers JMAP in a form filled in with other servers, until the person has
@@ -262,8 +304,14 @@ fn takes_suggestion(app: &AppWindow, protocol: MailProtocol) -> bool {
     }
     let shows_last = FORM.with_borrow(|form| {
         form.servers.as_ref().is_some_and(|config| {
+            // Another protocol's button changes a standard port with it.
+            let port = app.get_incoming_port();
+            let filled = config.incoming_port.to_string();
+            let same_port = port == filled
+                || (port == standard_incoming_port(protocol)
+                    && filled == standard_incoming_port(config.mail_protocol));
             app.get_incoming_host().as_str() == config.incoming_host
-                && app.get_incoming_port().as_str() == config.incoming_port.to_string()
+                && same_port
                 && app.get_smtp_host().as_str() == config.smtp_host
                 && app.get_smtp_port().as_str() == config.smtp_port.to_string()
                 && app.get_incoming_security().as_str()
@@ -342,6 +390,8 @@ fn apply(app: &AppWindow, email: &str, found: &Found) {
         })
     });
     let Some(discovery) = filled else {
+        // Another protocol's servers don't stay.
+        clear(app);
         // Likewise one with only JMAP, once that lookup is through.
         match &found.jmap {
             None if !chosen => notice.set_state("looking".into()),
@@ -366,11 +416,12 @@ fn apply(app: &AppWindow, email: &str, found: &Found) {
 fn fill_jmap(app: &AppWindow, email: &str, jmap: &JmapDiscovery) {
     app.set_jmap_url(jmap.url.as_str().into());
     FORM.with_borrow_mut(|form| form.jmap_url = Some(jmap.url.clone()));
-    fill_username(app, email, jmap.username.as_deref());
+    let username = jmap.username.as_ref().map(|name| name.for_address(email));
+    fill_username(app, email, username.as_deref());
     let notice = app.global::<AccountDiscovery>();
     notice.set_jmap(true);
     notice.set_source(source_name(jmap.source).into());
-    notice.set_mail_host(jmap.host.as_deref().unwrap_or_default().into());
+    notice.set_mail_host(jmap.host.as_str().into());
     notice.set_trusted(jmap.trusted);
     notice.set_checked(jmap.checked);
     notice.set_confirmed(false);
@@ -439,7 +490,7 @@ fn apply_check(app: &AppWindow, confirmed: &JmapDiscovery, checked: Option<JmapD
 
 /// Shows the server of another domain to which the domain's own address led
 /// while connecting, for the person to confirm. Nobody has signed in there.
-pub(super) fn led_elsewhere(app: &AppWindow, url: &str) {
+pub(super) fn led_elsewhere(app: &AppWindow, jmap: JmapDiscovery) {
     let email = app.get_account_email();
     let Some(domain) = lookup_domain(&email) else {
         return;
@@ -448,17 +499,14 @@ pub(super) fn led_elsewhere(app: &AppWindow, url: &str) {
         return;
     }
     // A lookup that still runs has nothing to add.
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+    drop_lookup();
     let found = FORM.with_borrow_mut(|form| {
-        let found = form
-            .found
-            .take()
-            .filter(|found| found.domain == domain)
-            .unwrap_or_default();
+        let known = form.found.take().filter(|found| found.domain == domain);
         let found = Found {
             domain,
-            jmap: Some(Some(autoconfig::jmap_elsewhere(url))),
-            ..found
+            address: email.trim().to_owned(),
+            servers: Some(known.and_then(|found| found.servers.flatten())),
+            jmap: Some(Some(jmap)),
         };
         form.found = Some(found.clone());
         found
@@ -497,7 +545,8 @@ fn transport(
             smtp.map_or(ConnectionSecurity::Tls, |server| server.security),
         )),
     };
-    Some((config, incoming.username.clone()))
+    let username = incoming.username.as_ref();
+    Some((config, username.map(|name| name.for_address(email))))
 }
 
 fn fill(app: &AppWindow, config: &AccountConfig, username: Option<&str>) {
@@ -601,6 +650,7 @@ mod tests {
             port,
             security,
             username: None,
+            personal: false,
         }
     }
 
@@ -611,7 +661,7 @@ mod tests {
             mail_host: None,
             provider_name: None,
             imap: Some(MailServer {
-                username: Some("ada".into()),
+                username: Some("%EMAILLOCALPART%".into()),
                 ..server("imap.example.org", 993, ConnectionSecurity::Tls)
             }),
             pop3: None,
@@ -690,10 +740,11 @@ mod tests {
     }
 
     /// The form waits for its lookup.
-    fn look_up(app: &AppWindow) {
+    fn begin_lookup(app: &AppWindow) {
         FORM.with_borrow_mut(|form| {
             form.found = Some(Found {
                 domain: "example.com".into(),
+                address: "ada@example.com".into(),
                 ..Found::default()
             });
         });
@@ -717,10 +768,11 @@ mod tests {
     fn jmap(url: &str, source: DavSource) -> JmapDiscovery {
         JmapDiscovery {
             url: url.into(),
+            host: "example.com".into(),
+            domain: "example.com".into(),
             username: None,
             source,
             trusted: true,
-            host: None,
             checked: true,
             bases: Vec::new(),
         }
@@ -731,8 +783,17 @@ mod tests {
         JmapDiscovery {
             trusted: false,
             checked: false,
-            host: Some(host.into()),
+            host: host.into(),
             ..jmap(url, DavSource::Dns)
+        }
+    }
+
+    /// The server that a redirect of the domain's own address led to.
+    fn redirected() -> JmapDiscovery {
+        JmapDiscovery {
+            checked: true,
+            source: DavSource::WellKnown,
+            ..outside("https://api.hoster.example", "hoster.example")
         }
     }
 
@@ -747,7 +808,7 @@ mod tests {
             connected.borrow_mut().pop()
         };
         app.set_account_protocol("jmap".into());
-        look_up(&app);
+        begin_lookup(&app);
         assert_eq!(connect(), None, "the lookup still runs");
         servers_arrive(&app, None);
         assert_eq!(state(&app), "looking");
@@ -804,14 +865,14 @@ mod tests {
         headless();
         let (app, connected) = new_form();
         app.set_account_protocol("jmap".into());
-        look_up(&app);
+        begin_lookup(&app);
         servers_arrive(&app, None);
         jmap_arrives(&app, None);
         assert_eq!(state(&app), "none");
         press(&app, "Connect account");
         assert_eq!(connected.borrow_mut().pop().unwrap(), ["jmap", "", ""]);
 
-        led_elsewhere(&app, "https://api.hoster.example");
+        led_elsewhere(&app, redirected());
         assert_eq!(app.get_jmap_url(), "https://api.hoster.example");
         assert_eq!(state(&app), "found");
         press(&app, "Connect account");
@@ -824,9 +885,22 @@ mod tests {
             ["jmap", "", "https://api.hoster.example"]
         );
 
+        // Found by the search it waits as well.
+        app.set_jmap_url("".into());
+        begin_lookup(&app);
+        servers_arrive(&app, None);
+        jmap_arrives(&app, Some(redirected()));
+        assert_eq!(app.get_jmap_url(), "https://api.hoster.example");
+        press(&app, "Connect account");
+        assert_eq!(connected.borrow_mut().pop(), None, "not confirmed");
+        assert_eq!(
+            app.global::<AccountDiscovery>().get_mail_host(),
+            "hoster.example"
+        );
+
         // A server the person typed meanwhile stays.
         app.set_jmap_url("https://mail.example.net".into());
-        led_elsewhere(&app, "https://api.hoster.example");
+        led_elsewhere(&app, redirected());
         assert_eq!(app.get_jmap_url(), "https://mail.example.net");
         app.hide().unwrap();
     }
@@ -837,7 +911,7 @@ mod tests {
     fn a_slow_jmap_server_holds_up_nobody() {
         headless();
         let (app, connected) = new_form();
-        look_up(&app);
+        begin_lookup(&app);
         servers_arrive(&app, Some(imap_servers()));
         assert_eq!(state(&app), "found");
         assert_eq!(app.get_incoming_host(), "imap.example.org");
@@ -849,7 +923,7 @@ mod tests {
         assert!(app.global::<AccountDiscovery>().get_confirmed());
 
         app.set_account_protocol("jmap".into());
-        look_up(&app);
+        begin_lookup(&app);
         app.set_jmap_url("https://mail.example.net".into());
         press(&app, "Connect account");
         assert_eq!(
@@ -875,6 +949,59 @@ mod tests {
         runtime
     }
 
+    /// Correcting the part before the @ starts nothing over, and the username
+    /// goes with the address.
+    #[test]
+    fn a_corrected_address_keeps_the_search_and_its_servers() {
+        headless();
+        let (app, _) = new_form();
+        let _runtime = suggest_without_lookups(&app);
+        let correct = |email: &str| {
+            app.set_account_email(email.into());
+            app.invoke_suggest_account_settings(email.into());
+        };
+        begin_lookup(&app);
+        let running = LOOKUP.load(Ordering::SeqCst);
+        correct("ada.b@example.com");
+        assert_eq!(state(&app), "looking");
+        servers_arrive(&app, Some(imap_servers()));
+        assert_eq!(app.get_account_username(), "ada");
+        correct("ada.l@example.com");
+        assert_eq!(state(&app), "found");
+        assert_eq!(app.get_incoming_host(), "imap.example.org");
+        assert_eq!(app.get_account_username(), "ada.l");
+        press(&app, "POP3");
+        assert_eq!(
+            (state(&app).as_str(), app.get_incoming_host().as_str()),
+            ("none", "")
+        );
+        press(&app, "IMAP");
+        assert_eq!(app.get_incoming_host(), "imap.example.org");
+        assert_eq!(LOOKUP.load(Ordering::SeqCst), running, "the same search");
+
+        // A server named after the person belongs to one address.
+        let imap = imap_servers();
+        let named = Discovery {
+            imap: imap.imap.clone().map(|imap| MailServer {
+                personal: true,
+                ..imap
+            }),
+            ..imap
+        };
+        begin_lookup(&app);
+        let put = |found: &mut Found| found.servers = Some(Some(named.clone()));
+        assert_eq!(arrive(&app, "ada@example.com", put), None);
+        assert_eq!(state(&app), "found");
+        assert_eq!(
+            arrive(&app, "ada.l@example.com", put).as_deref(),
+            Some("example.com")
+        );
+        correct("ada.m@example.com");
+        assert_eq!(state(&app), "looking");
+        assert_ne!(LOOKUP.load(Ordering::SeqCst), running, "a new search");
+        app.hide().unwrap();
+    }
+
     /// A corrected address starts with IMAP again, unless the person chose
     /// the protocol.
     #[test]
@@ -883,7 +1010,7 @@ mod tests {
         let (app, _) = new_form();
         let _runtime = suggest_without_lookups(&app);
         let only_jmap = || {
-            look_up(&app);
+            begin_lookup(&app);
             servers_arrive(&app, None);
             jmap_arrives(
                 &app,
@@ -919,7 +1046,7 @@ mod tests {
         let _runtime = suggest_without_lookups(&app);
         let offers = || app.global::<AccountDiscovery>().get_offers_jmap();
         let found = jmap("https://jmap.example.com", DavSource::Dns);
-        look_up(&app);
+        begin_lookup(&app);
         servers_arrive(&app, Some(imap_servers()));
         assert!(!offers());
         app.set_account_username("ada lovelace".into());
@@ -954,7 +1081,7 @@ mod tests {
         headless();
         let (app, _) = new_form();
         let found = jmap("https://jmap.example.com", DavSource::WellKnown);
-        look_up(&app);
+        begin_lookup(&app);
         servers_arrive(&app, None);
         assert_eq!(state(&app), "looking", "JMAP may still be found");
         jmap_arrives(&app, Some(found.clone()));
@@ -962,13 +1089,13 @@ mod tests {
         assert_eq!(app.get_jmap_url(), "https://jmap.example.com");
 
         app.set_account_protocol("imap".into());
-        look_up(&app);
+        begin_lookup(&app);
         servers_arrive(&app, None);
         jmap_arrives(&app, None);
         assert_eq!(protocol(&app), "imap");
         assert_eq!(state(&app), "none");
 
-        look_up(&app);
+        begin_lookup(&app);
         let imap = imap_servers();
         let pop3 = Discovery {
             pop3: imap.imap.clone(),
@@ -991,12 +1118,12 @@ mod tests {
         let found = jmap("https://jmap.example.com", DavSource::WellKnown);
         let offers = || app.global::<AccountDiscovery>().get_offers_jmap();
         press(&app, "IMAP");
-        look_up(&app);
+        begin_lookup(&app);
         servers_arrive(&app, None);
         assert_eq!(state(&app), "none");
         jmap_arrives(&app, Some(found.clone()));
         assert_eq!((protocol(&app).as_str(), offers()), ("imap", false));
-        look_up(&app);
+        begin_lookup(&app);
         servers_arrive(&app, Some(imap_servers()));
         jmap_arrives(&app, Some(found.clone()));
         assert_eq!((protocol(&app).as_str(), offers()), ("imap", false));
@@ -1004,7 +1131,7 @@ mod tests {
         // A form that opens anew starts over.
         press(&app, "Back");
         press(&app, "Connect another provider");
-        look_up(&app);
+        begin_lookup(&app);
         app.set_incoming_host("mail.example.net".into());
         servers_arrive(&app, None);
         jmap_arrives(&app, Some(found.clone()));
@@ -1012,7 +1139,7 @@ mod tests {
         assert_eq!(app.get_incoming_host(), "mail.example.net");
 
         app.set_incoming_host("".into());
-        look_up(&app);
+        begin_lookup(&app);
         servers_arrive(&app, Some(imap_servers()));
         app.set_incoming_host("mail.example.net".into());
         jmap_arrives(&app, Some(found));

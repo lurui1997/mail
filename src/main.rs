@@ -8881,9 +8881,9 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                         };
                         // A JMAP server of another domain is shown in the
                         // form as well, which asks to confirm it.
-                        if let flectar_mail_core::error::CoreError::JmapElsewhere(url) = error {
+                        if let flectar_mail_core::error::CoreError::JmapElsewhere(found) = error {
                             let _ = window.upgrade_in_event_loop(move |app| {
-                                account_discovery::led_elsewhere(&app, &url);
+                                account_discovery::led_elsewhere(&app, *found);
                             });
                             break Err(UiMessage::EMPTY);
                         }

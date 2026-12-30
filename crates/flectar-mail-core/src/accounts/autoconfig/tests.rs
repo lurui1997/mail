@@ -91,7 +91,8 @@ fn provider_files_give_the_usable_servers_with_placeholders_filled() {
             host: "imap.example.com".into(),
             port: 993,
             security: ConnectionSecurity::Tls,
-            username: Some("ada".into()),
+            username: Some("%EMAILLOCALPART%".into()),
+            personal: false,
         })
     );
     // A server without encryption is never offered.
@@ -103,7 +104,8 @@ fn provider_files_give_the_usable_servers_with_placeholders_filled() {
             host: "smtp.example.com".into(),
             port: 587,
             security: ConnectionSecurity::Starttls,
-            username: Some("ada@example.com".into()),
+            username: Some("%EMAILADDRESS%".into()),
+            personal: false,
         })
     );
     assert_eq!(
@@ -120,7 +122,8 @@ fn draft_files_give_jmap_and_https_address_books_only() {
         discovery.jmap,
         Some(DavServer {
             url: "https://jmap.example.net/.well-known/jmap".into(),
-            username: Some("ada@example.com".into()),
+            username: Some("%EMAILADDRESS%".into()),
+            personal: false,
         })
     );
     // Kerberos sign-in can't take the password the form asks for.
@@ -131,6 +134,42 @@ fn draft_files_give_jmap_and_https_address_books_only() {
     );
     // A calendar served over plain HTTP isn't used.
     assert_eq!(discovery.caldav, None);
+}
+
+/// What a file says about the person goes with the address that is typed,
+/// and a server named after them is marked.
+#[test]
+fn names_for_the_person_stay_open_for_another_address() {
+    let parsed = |file: &str| {
+        let config = parse::parse(file, &placeholders()).unwrap();
+        Discovery::from_config(config, Source::Provider, true).unwrap()
+    };
+    let found = parsed(PROVIDER_FILE);
+    let name = |server: Option<MailServer>, address| {
+        server.unwrap().username.unwrap().for_address(address)
+    };
+    assert_eq!(name(found.imap.clone(), "ada@example.com"), "ada");
+    assert_eq!(name(found.imap.clone(), " ada.l@example.com "), "ada.l");
+    assert_eq!(
+        name(found.smtp.clone(), "ada.l@example.com"),
+        "ada.l@example.com"
+    );
+    assert!(!found.personal());
+
+    let file = PROVIDER_FILE
+        .replace("imap.example.com", "%EMAILLOCALPART%.example.com")
+        .replace(
+            "https://jmap.example.net/",
+            "https://jmap.example.net/%EMAILADDRESS%/",
+        );
+    let found = parsed(&file);
+    assert_eq!(found.imap.as_ref().unwrap().host, "ada.example.com");
+    assert!(found.personal());
+    let jmap = found.jmap.unwrap();
+    assert!(
+        jmap.personal && jmap.url.contains("ada@example.com"),
+        "{jmap:?}"
+    );
 }
 
 #[test]

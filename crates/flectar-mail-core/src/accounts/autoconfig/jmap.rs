@@ -5,25 +5,27 @@
 //! leave JMAP out and a domain's website is often on another server.
 //!
 //! They are looked up beside the file, so the other servers never wait for
-//! this one, and an address the domain vouches for counts only once a JMAP
-//! server has answered there. A server that could be anyone's isn't
-//! contacted before the person confirms it, as for calendars and contacts
-//! (RFC 6764 section 8), and is checked then. No question carries the email
-//! address or a password.
+//! this one, and an address counts only once a JMAP server has answered
+//! there. A server that could be anyone's isn't contacted before the person
+//! confirms it, as for calendars and contacts (RFC 6764 section 8), and is
+//! checked then. So is one of another domain that a redirect leads to. No
+//! question carries the email address or a password.
 
 use std::{future::Future, time::Duration};
 
-use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use reqwest::{StatusCode, header};
 use url::Url;
 
 use super::dav::{DavSource, MAX_REDIRECTS, PROBE_TIMEOUT, Pending, in_domain, registrable};
-use super::{Discovery, Source, split_address};
+use super::{Discovery, SignInName, split_address};
 use crate::jmap::client::normalize_base_url;
 use crate::net::dns;
 
 /// How long one place may take to answer, with all its redirects.
 const PLACE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the whole search may take. A form with JMAP chosen waits for it.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// How many of the servers a domain's records name are tried.
 const MAX_SERVERS: usize = 3;
 /// More than a Session lists for hundreds of shared accounts.
@@ -34,22 +36,63 @@ const MAX_SESSION_BYTES: usize = 1024 * 1024;
 pub struct JmapDiscovery {
     /// The address to connect to, on the host that takes the password.
     pub url: String,
+    /// The registrable domain of the server at `url`.
+    pub host: String,
+    /// The email address's domain.
+    pub domain: String,
     /// The sign-in name, when a configuration file gives one.
-    pub username: Option<String>,
+    pub username: Option<SignInName>,
     pub source: DavSource,
-    /// False when the address could have been altered on the way and points
-    /// to a server the domain's certificates don't vouch for, so the person
-    /// confirms it before connecting.
+    /// False for a server of another domain that nothing vouches for, so the
+    /// person confirms it before connecting.
     pub trusted: bool,
-    /// The registrable domain of the server, when it's outside the
-    /// address's domain: the mail host for `Config(Source::MailHost)`, or
-    /// the SRV record's target.
-    pub host: Option<String>,
-    /// Whether a JMAP server answered at `url`. One that isn't trusted is
-    /// asked by [`check_jmap`] once the person has confirmed it.
+    /// Whether a JMAP server answered at `url`. One that has to be confirmed
+    /// is asked by [`check_jmap`] afterwards, unless a redirect led to it.
     pub checked: bool,
     /// The addresses [`check_jmap`] asks for this server, in order.
     pub bases: Vec<Url>,
+}
+
+impl JmapDiscovery {
+    /// The server that answered at `url`, after a question for `domain`. This
+    /// is the only place that decides who confirms an answer, whichever way
+    /// led to it: a redirect to a server of another domain is never trusted.
+    /// `named` is the address the question began with, when something
+    /// trustworthy names it.
+    pub(crate) fn answered(
+        domain: &str,
+        named: Option<&Url>,
+        url: &Url,
+        source: DavSource,
+    ) -> Self {
+        let host = server_domain(url);
+        Self {
+            trusted: host == registrable(domain)
+                || named.is_some_and(|named| host == server_domain(named)),
+            url: shown(url),
+            host,
+            domain: domain.to_owned(),
+            username: None,
+            source,
+            checked: true,
+            bases: Vec::new(),
+        }
+    }
+
+    /// The server at `bases` that the person confirms before it is asked.
+    fn unasked(domain: &str, bases: Vec<Url>, source: DavSource) -> Option<Self> {
+        let first = bases.first()?;
+        Some(Self {
+            url: shown(first),
+            host: server_domain(first),
+            domain: domain.to_owned(),
+            username: None,
+            source,
+            trusted: false,
+            checked: false,
+            bases,
+        })
+    }
 }
 
 /// What an address answers to somebody who hasn't signed in.
@@ -71,18 +114,24 @@ pub(crate) struct Questions<'a> {
     pub ask: Box<dyn Fn(Url) -> Pending<'a, Answer> + Send + Sync + 'a>,
 }
 
-/// Looks up the servers for `address`. The mail servers go to `servers` as
-/// soon as they are known, and the JMAP server is returned.
+/// Looks up the servers for `address`. The mail servers go to `servers` and
+/// the JMAP server to `jmap`, each as soon as it is known.
 pub async fn discover_account(
     address: &str,
     servers: impl FnOnce(Option<&Discovery>) + Send,
-) -> Option<JmapDiscovery> {
+    jmap: impl FnOnce(Option<JmapDiscovery>) + Send,
+) {
     let config = async {
         let found = super::discover(address).await;
         servers(found.as_ref());
         found
+    }
+    .shared();
+    let questions = questions();
+    let search = async {
+        jmap(discover_jmap_with(address, config.clone(), &questions).await);
     };
-    discover_jmap_with(address, config, &questions()).await
+    futures::join!(config.clone(), search);
 }
 
 fn questions() -> Questions<'static> {
@@ -104,29 +153,45 @@ fn questions() -> Questions<'static> {
 }
 
 /// The first place in order at which a JMAP server answers. All that can name
-/// one are asked at once, and a result counts once every place above it has
-/// failed. The mail server is asked after them.
+/// one are asked at once, and an answer counts once every place above it is
+/// through. The mail server is asked after them. A server that has to be
+/// confirmed before it is asked comes last, as nothing shows yet that it has
+/// JMAP. When the time for the search is up, what has answered by then counts.
 pub(crate) async fn discover_jmap_with(
     address: &str,
     config: impl Future<Output = Option<Discovery>> + Send,
     questions: &Questions<'_>,
 ) -> Option<JmapDiscovery> {
-    let Some((_, domain)) = split_address(address) else {
-        config.await;
-        return None;
-    };
+    let (_, domain) = split_address(address)?;
     let config = config.shared();
     let file = config.clone();
-    let mut places = FuturesOrdered::new();
-    places.push_back(async move { from_config(&file.await?, questions).await }.boxed());
-    places.push_back(from_dns(&domain, questions).boxed());
-    places.push_back(from_website(&domain, questions).boxed());
-    while let Some(found) = places.next().await {
-        if found.is_some() {
-            return found;
+    let places = [
+        async { from_config(&file.await?, &domain, questions).await }.boxed(),
+        from_dns(&domain, questions).boxed(),
+        from_website(&domain, questions).boxed(),
+    ];
+    let mut results: [Option<Option<JmapDiscovery>>; 3] = Default::default();
+    let search = async {
+        let mut pending = places
+            .into_iter()
+            .enumerate()
+            .map(|(index, place)| async move { (index, place.await) })
+            .collect::<FuturesUnordered<_>>();
+        while let Some((index, found)) = pending.next().await {
+            results[index] = Some(found);
+            let through = results.iter().map_while(Option::as_ref).flatten();
+            if let Some(found) = through.clone().find(|found| found.checked) {
+                return Some(found.clone());
+            }
         }
+        from_mail_server(&config.await?, &domain, questions).await
+    };
+    if let Ok(Some(found)) = tokio::time::timeout(SEARCH_TIMEOUT, search).await {
+        return Some(found);
     }
-    from_mail_server(&config.await?, &domain, questions).await
+    let found = results.into_iter().flatten().flatten().collect::<Vec<_>>();
+    let answered = found.iter().find(|found| found.checked);
+    answered.or(found.first()).cloned()
 }
 
 /// Asks the server the person confirmed whether it is a JMAP server. What
@@ -141,98 +206,81 @@ pub(crate) async fn check_jmap_with(
     found: &JmapDiscovery,
     questions: &Questions<'_>,
 ) -> Option<JmapDiscovery> {
-    let url = first_answering(&found.bases, questions).await?;
+    let (_, url) = first_answering(&found.bases, questions).await?;
     Some(JmapDiscovery {
-        host: server_domain(&url),
-        url,
-        checked: true,
-        ..found.clone()
+        username: found.username.clone(),
+        bases: found.bases.clone(),
+        ..JmapDiscovery::answered(&found.domain, None, &url, found.source)
     })
 }
 
-/// The server of another domain to which the domain's own address led while
-/// connecting ([`crate::error::CoreError::JmapElsewhere`]). It has answered,
-/// and the person confirms it.
-pub fn jmap_elsewhere(url: &str) -> JmapDiscovery {
-    JmapDiscovery {
-        url: url.to_owned(),
-        username: None,
-        source: DavSource::WellKnown,
-        trusted: false,
-        host: server_domain(url),
-        checked: true,
-        bases: Vec::new(),
-    }
-}
-
 /// The registrable domain of the server at `url`.
-fn server_domain(url: &str) -> Option<String> {
-    Url::parse(url).ok()?.host_str().map(registrable)
+fn server_domain(url: &Url) -> String {
+    registrable(url.host_str().unwrap_or_default())
 }
 
 /// Whether both addresses are on servers of one registrable domain.
 pub fn same_server_domain(one: &str, other: &str) -> bool {
-    server_domain(one).is_some_and(|domain| Some(domain) == server_domain(other))
+    match (Url::parse(one), Url::parse(other)) {
+        (Ok(one), Ok(other)) => server_domain(&one) == server_domain(&other),
+        _ => false,
+    }
 }
 
-/// A server at `bases`, asked now if it's trusted.
+/// A server at `bases`, asked now if it needs no confirming: something
+/// trustworthy names it, or it's in the address's domain and proves itself
+/// with that domain's certificate.
 async fn server(
+    domain: &str,
     bases: Vec<Url>,
     source: DavSource,
-    trusted: bool,
+    named: bool,
     questions: &Questions<'_>,
 ) -> Option<JmapDiscovery> {
-    let url = if trusted {
-        first_answering(&bases, questions).await?
-    } else {
-        shown(bases.first()?)
-    };
-    Some(JmapDiscovery {
-        url,
-        username: None,
-        source,
-        trusted,
-        host: None,
-        checked: trusted,
-        bases,
-    })
+    if !named && !in_domain(bases.first()?.host_str()?, domain) {
+        return JmapDiscovery::unasked(domain, bases, source);
+    }
+    let (named, url) = first_answering(&bases, questions).await?;
+    Some(JmapDiscovery::answered(domain, Some(named), &url, source))
 }
 
-async fn from_config(discovery: &Discovery, questions: &Questions<'_>) -> Option<JmapDiscovery> {
-    let entry = discovery.jmap.as_ref()?;
+/// The file's JMAP server. One whose address has the person's in it is left
+/// out, since asking there would send it before they connect.
+async fn from_config(
+    discovery: &Discovery,
+    domain: &str,
+    questions: &Questions<'_>,
+) -> Option<JmapDiscovery> {
+    let entry = discovery.jmap.as_ref().filter(|entry| !entry.personal)?;
     let source = DavSource::Config(discovery.source);
     let bases = entry_bases(&entry.url)?;
     Some(JmapDiscovery {
         username: entry.username.clone(),
-        host: discovery.mail_host.clone(),
-        ..server(bases, source, discovery.trusted, questions).await?
+        ..server(domain, bases, source, discovery.trusted, questions).await?
     })
 }
 
-/// The first server in the records' order that answers, or that has to be
-/// confirmed before it is asked.
+/// The first server in the records' order that answers. A server outside the
+/// domain could be anyone's (RFC 6764 section 8), so the first of those is
+/// kept for when none answers.
 async fn from_dns(domain: &str, questions: &Questions<'_>) -> Option<JmapDiscovery> {
     let services = (questions.services)(domain.to_owned()).await?;
+    let mut outside = None;
     for service in services.into_iter().take(MAX_SERVERS) {
         let Ok(base) = Url::parse(&format!("https://{}:{}", service.target, service.port)) else {
             continue;
         };
-        // A server in the queried domain proves itself with that domain's
-        // certificate. One elsewhere could be anyone's.
-        let inside = in_domain(&service.target, domain);
-        if let Some(found) = server(vec![base], DavSource::Dns, inside, questions).await {
-            return Some(JmapDiscovery {
-                host: (!inside).then(|| registrable(&service.target)),
-                ..found
-            });
+        match server(domain, vec![base], DavSource::Dns, false, questions).await {
+            Some(found) if found.checked => return Some(found),
+            found => outside = outside.or(found),
         }
     }
-    None
+    outside
 }
 
 async fn from_website(domain: &str, questions: &Questions<'_>) -> Option<JmapDiscovery> {
     let base = Url::parse(&format!("https://{domain}")).ok()?;
-    server(vec![base], DavSource::WellKnown, true, questions).await
+    server(domain, vec![base], DavSource::WellKnown, true, questions).await
 }
 
 /// The file's mail server, when JMAP answers there too. Nothing says that it
@@ -244,17 +292,15 @@ async fn from_mail_server(
     questions: &Questions<'_>,
 ) -> Option<JmapDiscovery> {
     let mail = discovery.imap.as_ref().or(discovery.pop3.as_ref())?;
-    // A server in the domain proves itself with that domain's certificate,
-    // also when the file could have been altered on the way.
-    let own = discovery.source == Source::Provider && in_domain(&mail.host, domain);
-    if mail.host == domain || !(discovery.trusted || own) {
+    if mail.host == domain || mail.personal {
         return None;
     }
     let base = Url::parse(&format!("https://{}", mail.host)).ok()?;
     let source = DavSource::Config(discovery.source);
-    Some(JmapDiscovery {
+    let found = server(domain, vec![base], source, discovery.trusted, questions).await?;
+    found.checked.then(|| JmapDiscovery {
         username: mail.username.clone(),
-        ..server(vec![base], source, true, questions).await?
+        ..found
     })
 }
 
@@ -272,13 +318,16 @@ fn entry_bases(entry: &str) -> Option<Vec<Url>> {
     Some(bases)
 }
 
-/// The address to connect to for the first of `bases` at which a JMAP server
-/// answers.
-async fn first_answering(bases: &[Url], questions: &Questions<'_>) -> Option<String> {
+/// The first of `bases` at which a JMAP server answers, and the address to
+/// connect to for it.
+async fn first_answering<'a>(
+    bases: &'a [Url],
+    questions: &Questions<'_>,
+) -> Option<(&'a Url, Url)> {
     let asked = async {
         for base in bases {
             if let Some(url) = answering(base, questions).await {
-                return Some(shown(&url));
+                return Some((base, url));
             }
         }
         None

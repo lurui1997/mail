@@ -19,20 +19,7 @@ msgstr ""
 
 #: ui/account-discovery.slint
 msgid ""
-"{0}'s mail goes to servers at {1}, so this is {1}'s server. DNS answers can "
-"be forged, so check the address before connecting."
-msgstr ""
-
-#: ui/account-discovery.slint
-msgid ""
-"{0}'s DNS records point to a server at {1}. DNS answers can be forged, so "
-"check the address before connecting."
-msgstr ""
-
-#: ui/account-discovery.slint
-msgid ""
-"This server address for {} came over an unencrypted connection and could "
-"have been changed on the way. Check it before connecting."
+"This JMAP server is at {1}, not at {0}. Check the address before connecting."
 msgstr ""
 
 #: ui/account-discovery.slint
@@ -41,6 +28,7 @@ msgid ""
 "Check it before connecting."
 msgstr ""
 
+#. A provider's file is found through the domain's MX record.
 #: ui/account-discovery.slint
 msgid "The server address is filled in from {}'s DNS records."
 msgstr ""
@@ -119,6 +107,24 @@ msgstr ""
 msgid ""
 "No contacts server was found for {}. Your provider's help pages give its "
 "address."
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid ""
+"{0}'s mail goes to servers at {1}, so this is {1}'s server. DNS answers can "
+"be forged, so check the address before connecting."
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid ""
+"{0}'s DNS records point to a server at {1}. DNS answers can be forged, so "
+"check the address before connecting."
+msgstr ""
+
+#: ui/account-discovery.slint
+msgid ""
+"This server address for {} came over an unencrypted connection and could "
+"have been changed on the way. Check it before connecting."
 msgstr ""
 
 #: ui/address-books.slint

@@ -729,13 +729,13 @@ fn a_jmap_form_says_where_its_address_comes_from() {
                 "found",
                 "dns",
                 false,
-                "example.com's DNS records point to a server at hoster.example. DNS answers can be forged, so check the address before connecting.",
+                "This JMAP server is at hoster.example, not at example.com. Check the address before connecting.",
             ),
             (
                 "found",
                 "website",
                 false,
-                "The server address is filled in from example.com's website.",
+                "This JMAP server is at hoster.example, not at example.com. Check the address before connecting.",
             ),
         ] {
             lookup.set_source(source.into());

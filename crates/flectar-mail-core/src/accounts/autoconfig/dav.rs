@@ -128,7 +128,7 @@ pub(crate) async fn discover_dav_with(
     // The configuration and the DNS record are looked up at once; the
     // provider's own file comes first.
     let (config, srv) = futures::join!((lookups.config)(), (lookups.service)(srv_name.clone()));
-    if let Some(found) = config.and_then(|discovery| from_config(&discovery, service)) {
+    if let Some(found) = config.and_then(|discovery| from_config(&discovery, address, service)) {
         return Some(found);
     }
     if let Some(srv) = srv {
@@ -174,7 +174,7 @@ pub(crate) async fn discover_dav_with(
 }
 
 /// The calendar or address book a configuration names, over HTTPS.
-fn from_config(discovery: &Discovery, service: DavService) -> Option<DavDiscovery> {
+fn from_config(discovery: &Discovery, address: &str, service: DavService) -> Option<DavDiscovery> {
     let server = match service {
         DavService::Calendar => discovery.caldav.as_ref(),
         DavService::Contacts => discovery.carddav.as_ref(),
@@ -184,7 +184,10 @@ fn from_config(discovery: &Discovery, service: DavService) -> Option<DavDiscover
         .filter(|url| url.scheme() == "https")?;
     Some(DavDiscovery {
         url: server.url.clone(),
-        username: server.username.clone(),
+        username: server
+            .username
+            .as_ref()
+            .map(|name| name.for_address(address)),
         source: DavSource::Config(discovery.source),
         trusted: discovery.trusted,
         host: discovery.mail_host.clone(),
@@ -276,6 +279,7 @@ mod tests {
             caldav: Some(DavServer {
                 url: "https://dav.example.com/cal/".into(),
                 username: Some("ada".into()),
+                personal: false,
             }),
             carddav: None,
         }

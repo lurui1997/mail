@@ -27,7 +27,7 @@ mod parse;
 mod tests;
 
 pub use dav::{DavDiscovery, DavService, DavSource, discover_dav};
-pub use jmap::{JmapDiscovery, check_jmap, discover_account, jmap_elsewhere, same_server_domain};
+pub use jmap::{JmapDiscovery, check_jmap, discover_account, same_server_domain};
 
 use std::{future::Future, pin::Pin, time::Duration};
 
@@ -50,14 +50,38 @@ pub struct MailServer {
     pub port: u16,
     pub security: ConnectionSecurity,
     /// The sign-in name, when the file gives one.
-    pub username: Option<String>,
+    pub username: Option<SignInName>,
+    /// The host's name has the person's address or the part before its @ in
+    /// it, so nobody is asked there before connecting.
+    pub personal: bool,
+}
+
+/// A sign-in name as a file gives it. It can stand for the email address or
+/// for the part before its @, so it goes with whichever address is typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInName(String);
+
+impl SignInName {
+    pub fn for_address(&self, address: &str) -> String {
+        let address = address.trim();
+        let local_part = address.rsplit_once('@').map_or(address, |(local, _)| local);
+        parse::fill_person(&self.0, address, local_part)
+    }
+}
+
+impl From<&str> for SignInName {
+    fn from(name: &str) -> Self {
+        Self(name.to_owned())
+    }
 }
 
 /// A JMAP, CalDAV or CardDAV service a configuration file names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DavServer {
     pub url: String,
-    pub username: Option<String>,
+    pub username: Option<SignInName>,
+    /// The URL has the person's address or the part before its @ in it.
+    pub personal: bool,
 }
 
 /// Every usable server one file lists, in its order of preference.
@@ -112,6 +136,15 @@ impl Discovery {
             MailProtocol::Pop3 => self.pop3.as_ref(),
             _ => None,
         }
+    }
+
+    /// Whether a mail server's name is only right for the address that was
+    /// looked up.
+    pub fn personal(&self) -> bool {
+        [&self.imap, &self.pop3, &self.smtp]
+            .into_iter()
+            .flatten()
+            .any(|server| server.personal)
     }
 
     fn from_config(config: Config, source: Source, trusted: bool) -> Option<Self> {

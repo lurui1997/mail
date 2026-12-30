@@ -952,7 +952,14 @@ mod tests {
             CoreError::ImapParse(text()),
             CoreError::Jmap(text()),
             CoreError::JmapRefused(text()),
-            CoreError::JmapElsewhere(text()),
+            CoreError::JmapElsewhere(Box::new(
+                crate::accounts::autoconfig::JmapDiscovery::answered(
+                    "example.com",
+                    None,
+                    &url::Url::parse("https://ana.example.net").unwrap(),
+                    crate::accounts::autoconfig::DavSource::WellKnown,
+                ),
+            )),
             CoreError::Pop3(text()),
             CoreError::Exchange(text()),
             CoreError::ExchangeRefused(text()),

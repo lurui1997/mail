@@ -434,16 +434,19 @@ The domain's JMAP server is looked up at the same time (RFC 8620), and the other
 servers don't wait for it. An entry in the configuration file comes first, then
 the domain's JMAP record in DNS, and then the domain's own `/.well-known/jmap`
 address over HTTPS. If none of them leads to a server, the mail server from the
-configuration file is asked for the same address, unless you would have to confirm
-that server first. With JMAP chosen, the address is filled in once a JMAP
+configuration file is asked for the same address. An address counts once a JMAP
 server has answered there without a sign-in, so a website that answers
-everything isn't taken for one. A server that DNS places outside the address's
-domain isn't contacted until you tick **I checked this server and trust it**.
-Flectar Mail then asks it whether it is a JMAP server, and shows the address
-that gets your password before you can connect. When nothing was found and you
-connect with an empty address, the domain's own address is asked once more. If it
-leads to a server of another domain, Flectar Mail doesn't sign in there. It fills in
-that server and waits for the same tick.
+everything isn't taken for one. The search takes at most 20 seconds and sends
+nobody your email address.
+
+With JMAP chosen, the server's address is filled in before you can connect. A
+server of another domain waits until you tick **I checked this server and trust
+it**, also when your own domain's website leads there. Only a server that the
+provider's own configuration or the public database names over HTTPS needs no
+tick. A server outside your domain that DNS or an unencrypted file names isn't
+contacted before the tick, and is offered only if no other one answered. If
+nothing was found and you connect with an empty address, the domain's own
+address is asked once more under the same rule.
 
 IMAP stays chosen when a domain has both, and **Use JMAP** under the address
 changes the form over. JMAP may need a different password there, or an API token.

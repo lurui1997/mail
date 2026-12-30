@@ -5,7 +5,7 @@
 
 use quick_xml::{Reader, events::Event};
 
-use super::{Config, DavServer, MailServer};
+use super::{Config, DavServer, MailServer, SignInName};
 use crate::models::ConnectionSecurity;
 
 /// Autoconfig files are a few kilobytes. Anything much larger isn't one.
@@ -49,13 +49,33 @@ pub(super) struct Placeholders<'a> {
     pub domain: &'a str,
 }
 
+const ADDRESS: &str = "%EMAILADDRESS%";
+const LOCAL_PART: &str = "%EMAILLOCALPART%";
+const DOMAIN: &str = "%EMAILDOMAIN%";
+
 impl Placeholders<'_> {
     fn fill(&self, value: &str) -> String {
-        value
-            .replace("%EMAILADDRESS%", self.address)
-            .replace("%EMAILLOCALPART%", self.local_part)
-            .replace("%EMAILDOMAIN%", self.domain)
+        fill_person(value, self.address, self.local_part).replace(DOMAIN, self.domain)
     }
+
+    /// The server's sign-in name, which stays open for another address of
+    /// the domain.
+    fn sign_in_name(&self, server: &Element) -> Option<SignInName> {
+        let name = server.child_text("username")?.replace(DOMAIN, self.domain);
+        let name = name.trim();
+        (!name.is_empty() && !name.contains(['\r', '\n'])).then(|| name.into())
+    }
+}
+
+/// `value` with the placeholders for the person filled in.
+pub(super) fn fill_person(value: &str, address: &str, local_part: &str) -> String {
+    value
+        .replace(ADDRESS, address)
+        .replace(LOCAL_PART, local_part)
+}
+
+fn names_person(value: &str) -> bool {
+    value.contains(ADDRESS) || value.contains(LOCAL_PART)
 }
 
 /// The servers a file lists that this app can use, in the file's order of
@@ -118,7 +138,8 @@ fn mail_server(server: &Element, placeholders: &Placeholders<'_>) -> Option<Mail
     if !password_sign_in(server) {
         return None;
     }
-    let host = placeholders.fill(server.child_text("hostname")?);
+    let named = server.child_text("hostname")?;
+    let host = placeholders.fill(named);
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if !is_host_name(&host) {
         return None;
@@ -134,15 +155,12 @@ fn mail_server(server: &Element, placeholders: &Placeholders<'_>) -> Option<Mail
         socket if socket.eq_ignore_ascii_case("STARTTLS") => ConnectionSecurity::Starttls,
         _ => return None,
     };
-    let username = server
-        .child_text("username")
-        .map(|name| placeholders.fill(name).trim().to_owned())
-        .filter(|name| !name.is_empty() && !name.contains(['\r', '\n']));
     Some(MailServer {
         host,
         port,
         security,
-        username,
+        username: placeholders.sign_in_name(server),
+        personal: names_person(named),
     })
 }
 
@@ -150,23 +168,20 @@ fn url_server(server: &Element, placeholders: &Placeholders<'_>, dav: bool) -> O
     if !password_sign_in(server) {
         return None;
     }
-    let url = server
+    let named = server
         .child_text("url")
         .or_else(|| dav.then(|| server.child_text("serverURL")).flatten())?;
-    let url = url::Url::parse(placeholders.fill(url).trim()).ok()?;
+    let url = url::Url::parse(placeholders.fill(named).trim()).ok()?;
     if url.scheme() != "https" || url.host_str().is_none_or(|host| !is_host_name(host)) {
         return None;
     }
     if !url.username().is_empty() || url.password().is_some() {
         return None;
     }
-    let username = server
-        .child_text("username")
-        .map(|name| placeholders.fill(name).trim().to_owned())
-        .filter(|name| !name.is_empty() && !name.contains(['\r', '\n']));
     Some(DavServer {
         url: url.to_string(),
-        username,
+        username: placeholders.sign_in_name(server),
+        personal: names_person(named),
     })
 }
 
