@@ -9,6 +9,7 @@ use crate::db::repo::{self, folders::Folder};
 use crate::error::Result;
 use crate::models::{MessageSummary, ServerSearchCursor, ServerSearchPage};
 use crate::search::{Expr, Filter};
+use crate::sync::engine::SERVER_SEARCH_PAGES;
 use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
@@ -348,8 +349,12 @@ where
         let mut cursor = progress.cursor.clone().unwrap_or_default();
         // JMAP goes on past a number of results. Since the last answer, those
         // the agent got can have left the results, which moves the others up.
+        // It goes back by half of what one call can pass at most, so that each
+        // call comes further than the last one.
         if asked_before == 0 && cursor.page_token.is_none() {
-            cursor.position = cursor.position.saturating_sub(progress.seen.len() as u64);
+            let passes = SERVER_PAGES * SERVER_SEARCH_PAGES * (limit + 1);
+            let back = progress.seen.len().min(passes / 2);
+            cursor.position = cursor.position.saturating_sub(back as u64);
         }
         let Ok(asked) = tokio::time::timeout_at(deadline, ask(cursor)).await else {
             problem = Some(ServerSearchProblem::NoAnswer);
@@ -586,6 +591,69 @@ mod tests {
             progress = gathered.progress;
         }
         assert!(progress.ended && progress.waiting.is_empty());
+    }
+
+    /// A search passes the mail that is here already, a limited number of
+    /// pages in each call. With many matches the agent still gets to the last.
+    #[tokio::test]
+    async fn an_agent_gets_past_any_number_of_matches() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = core(directory.path()).await;
+        core.db
+            .write(|conn| {
+                testutil::seed_account(conn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let one = messages_in(&core, vec![1]).await.remove(0);
+        for (limit, matches) in [(1, 500), (10, 2_500)] {
+            // Newest first, as a JMAP server gives them.
+            let mail = (0..matches)
+                .map(|index| MessageSummary {
+                    id: index + 1,
+                    date: 100_000 - index,
+                    ..one.clone()
+                })
+                .collect::<Vec<_>>();
+            let here = RefCell::new(HashSet::new());
+            let mut progress = AccountProgress::default();
+            let mut got = Vec::new();
+            while !progress.ended || !progress.waiting.is_empty() {
+                let waiting = mail.iter().filter(|m| progress.waiting.contains(&m.id));
+                let waiting = waiting.cloned().collect();
+                let deadline = Instant::now() + TIME_LIMIT;
+                let gathered = gather(progress, waiting, limit, deadline, |cursor| {
+                    // As the search of a JMAP account goes on.
+                    let (size, mut position) = (limit + 1, cursor.position as usize);
+                    let (mut found, mut new, mut more) = (Vec::new(), 0, true);
+                    for _ in 0..SERVER_SEARCH_PAGES {
+                        let page = mail.iter().skip(position).take(size);
+                        let page = page.cloned().collect::<Vec<_>>();
+                        position += page.len();
+                        more = page.len() == size;
+                        let mut here = here.borrow_mut();
+                        new += page.iter().filter(|m| here.insert(m.id)).count();
+                        found.extend(page);
+                        if !more || new >= size {
+                            break;
+                        }
+                    }
+                    let next = more.then_some(position as u64);
+                    async move { Ok(page(&found, next)) }
+                })
+                .await
+                .unwrap();
+                assert!(
+                    !gathered.messages.is_empty(),
+                    "limit {limit}: nothing new after {} matches",
+                    got.len()
+                );
+                got.extend(ids(&gathered.messages));
+                progress = gathered.progress;
+            }
+            assert_eq!(got, ids(&mail), "limit {limit}");
+        }
     }
 
     #[tokio::test]
