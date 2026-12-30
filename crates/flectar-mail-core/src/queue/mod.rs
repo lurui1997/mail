@@ -899,8 +899,6 @@ async fn execute_on_imap(
             let Some(folder) = still else {
                 return Ok(());
             };
-            let uid = valid_uid(row.uid)
-                .ok_or_else(|| CoreError::Other("message is waiting for its UID".into()))?;
             let selected = imap::select(session, &folder.path).await?;
             match (folder.uidvalidity, selected.uid_validity) {
                 (Some(stored), Some(remote)) if stored == remote => {}
@@ -910,6 +908,13 @@ async fn execute_on_imap(
                     ));
                 }
             }
+            let uid = match valid_uid(row.uid) {
+                Some(uid) => uid,
+                None => match uid_to_delete(ctx, session, (&folder, &selected), &row).await? {
+                    Some(uid) => uid,
+                    None => return forget_gone(ctx, message_id).await,
+                },
+            };
             imap::uid_delete_permanently(session, uid).await?;
             crate::sync::finish_permanent_delete(ctx, action.message_id).await
         }
@@ -936,6 +941,68 @@ async fn execute_on_imap(
             tracing::warn!(kind = other, "unknown action kind");
             Ok(())
         }
+    }
+}
+
+/// The UID of a message to delete for good whose UID isn't known here, in the
+/// `folder` it is listed in, just `selected`. None if the server doesn't have
+/// it there, which only a look at the whole folder tells.
+///
+/// Several messages can have one Message-ID. So this fails unless all of them
+/// are known, and all but this one are other messages here.
+async fn uid_to_delete(
+    ctx: &SyncCtx,
+    session: &mut Session,
+    (folder, selected): (&repo::folders::Folder, &imap::SelectedFolder),
+    row: &repo::messages::MessageRow,
+) -> Result<Option<u32>> {
+    let waits = || CoreError::Other("message is waiting for its UID".into());
+    let bare = bare_message_id(row.message_id.as_deref()).ok_or_else(waits)?;
+    let there = (folder.id, selected);
+    let copies = copies_in_folder(&ctx.newest_mail, session, there, bare).await?;
+    let uids = copies.mail.iter().map(|copy| copy.uid).collect::<Vec<_>>();
+    let (folder_id, id, name) = (folder.id, row.id, bare.to_owned());
+    let (others, date) = ctx
+        .db
+        .read(move |conn| {
+            Ok((
+                repo::messages::others_named(conn, folder_id, id, &name, &uids)?,
+                repo::messages::internal_date(conn, id)?,
+            ))
+        })
+        .await?;
+    let fits = |copy: &imap::FetchedHeader| match row.size {
+        Some(size) => copy.size.map(i64::from) == Some(size),
+        None => date.is_none() || copy.internal_date_ms == date,
+    };
+    let mut unknown = copies
+        .mail
+        .iter()
+        .filter(|copy| !others.contains(&Some(copy.uid)));
+    match (unknown.next(), unknown.next()) {
+        (None, _) if copies.whole => Ok(None),
+        // Another message without a UID can be the one that was found.
+        (Some(copy), None) if copies.all && !others.contains(&None) && fits(copy) => {
+            Ok(Some(copy.uid))
+        }
+        _ => Err(waits()),
+    }
+}
+
+/// Removes a message that the server doesn't have where it is listed here,
+/// unless its UID became known meanwhile.
+async fn forget_gone(ctx: &SyncCtx, message_id: i64) -> Result<()> {
+    crate::sync::remove_but(ctx, vec![message_id], |conn, id| {
+        Ok(repo::messages::get_row(conn, id)?.is_some_and(|row| row.uid.is_some()))
+    })
+    .await?;
+    let left = ctx
+        .db
+        .read(move |conn| repo::messages::get_row(conn, message_id))
+        .await?;
+    match left {
+        Some(_) => Err(CoreError::Other("message got its UID meanwhile".into())),
+        None => Ok(()),
     }
 }
 
@@ -1107,6 +1174,8 @@ struct Newest {
     state: (Option<i64>, i64),
     /// A hash of each Message-ID, with the message's UID.
     names: Vec<(u64, u32)>,
+    /// Whether these are all the messages of the folder.
+    whole: bool,
 }
 
 impl NewestMail {
@@ -1117,15 +1186,16 @@ impl NewestMail {
     const FOLDERS: usize = 8;
 
     /// The messages of the folder `folder_id`, just `selected`, that may have
-    /// the Message-ID `bare`. A server that doesn't say its next UID, which
-    /// tells whether there is new mail, isn't asked.
+    /// the Message-ID `bare`, and whether the whole folder was looked through
+    /// for them. Some can be gone since. A server that doesn't say its next
+    /// UID, which tells whether there is new mail, isn't asked.
     async fn named(
         &self,
         session: &mut Session,
         folder_id: i64,
         selected: &imap::SelectedFolder,
         bare: &str,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<(Vec<u32>, bool)> {
         let hash = |name: &str| {
             use std::hash::{DefaultHasher, Hash, Hasher};
             let mut hasher = DefaultHasher::new();
@@ -1137,17 +1207,24 @@ impl NewestMail {
             let named = names.iter().filter(|(name, _)| *name == wanted);
             named.map(|(_, uid)| *uid).collect::<Vec<_>>()
         };
-        let Some(next) = selected.uid_next.filter(|_| selected.exists > 0) else {
-            return Ok(Vec::new());
+        if selected.exists == 0 {
+            return Ok((Vec::new(), true));
+        }
+        let Some(next) = selected.uid_next else {
+            return Ok((Vec::new(), false));
         };
         let state = (selected.uid_validity, next);
         {
             let folders = self.0.lock().unwrap_or_else(|lock| lock.into_inner());
             if let Some(kept) = folders.get(&folder_id).filter(|kept| kept.state == state) {
-                return Ok(among(&kept.names));
+                return Ok((among(&kept.names), kept.whole));
             }
         }
         let mail = imap::uid_fetch_newest_message_ids(session, selected.exists, Self::MOST).await?;
+        // A server can send fewer than it was asked for. What came since the
+        // folder was opened doesn't make up for one of those.
+        let before = mail.iter().filter(|mail| i64::from(mail.uid) < next);
+        let whole = before.count() >= selected.exists as usize;
         let names = mail.into_iter().filter_map(|message| {
             let name = message.message_id?;
             Some((hash(&name), message.uid))
@@ -1158,8 +1235,15 @@ impl NewestMail {
         if folders.len() >= Self::FOLDERS {
             folders.clear();
         }
-        folders.insert(folder_id, Newest { state, names });
-        Ok(found)
+        folders.insert(
+            folder_id,
+            Newest {
+                state,
+                names,
+                whole,
+            },
+        );
+        Ok((found, whole))
     }
 }
 
@@ -1194,9 +1278,42 @@ pub(crate) async fn uid_in_folder(
     };
     let mut candidates = search_message_id(session, bare).await?;
     if candidates.is_empty() {
-        candidates = newest.named(session, folder_id, selected, bare).await?;
+        (candidates, _) = newest.named(session, folder_id, selected, bare).await?;
     }
     newest_named(session, bare, &candidates).await
+}
+
+/// The messages of a folder that have one Message-ID.
+struct Copies {
+    /// With those that await expunge.
+    mail: Vec<imap::FetchedHeader>,
+    /// Whether the whole folder was looked through for them. A search that
+    /// finds nothing isn't proof that there is nothing.
+    whole: bool,
+    /// Whether there are no others: the whole folder was looked through, or
+    /// the server's search found each of them.
+    all: bool,
+}
+
+/// All messages in the folder `folder_id`, just `selected`, that have the
+/// Message-ID `bare`, where [`uid_in_folder`] returns the newest.
+async fn copies_in_folder(
+    newest: &NewestMail,
+    session: &mut Session,
+    (folder_id, selected): (i64, &imap::SelectedFolder),
+    bare: &str,
+) -> Result<Copies> {
+    let (mut candidates, whole) = newest.named(session, folder_id, selected, bare).await?;
+    let mut searched = Vec::new();
+    if !whole {
+        searched = search_message_id(session, bare).await?;
+        candidates.extend(&searched);
+        candidates.sort_unstable();
+        candidates.dedup();
+    }
+    let mail = headers_named(session, bare, &candidates).await?;
+    let all = whole || mail.iter().all(|copy| searched.contains(&copy.uid));
+    Ok(Copies { mail, whole, all })
 }
 
 fn bare_message_id(message_id: Option<&str>) -> Option<&str> {
@@ -1216,23 +1333,33 @@ async fn newest_named(
     bare: &str,
     candidates: &[u32],
 ) -> Result<Option<u32>> {
-    let mut newest = None;
+    let named = headers_named(session, bare, candidates).await?;
+    let stays = named.iter().filter(|header| !header.flags.deleted);
+    Ok(stays.map(|header| header.uid).max())
+}
+
+/// Those of `candidates` in the selected mailbox that have the Message-ID
+/// `bare`.
+async fn headers_named(
+    session: &mut Session,
+    bare: &str,
+    candidates: &[u32],
+) -> Result<Vec<imap::FetchedHeader>> {
+    let mut found = Vec::new();
     for chunk in candidates.chunks(100) {
         let uids = chunk
             .iter()
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        for header in imap::fetch_headers(session, &uids).await? {
-            if !header.flags.deleted
-                && crate::mime::parse_header_block(&header.header_bytes)
-                    .is_ok_and(|parsed| parsed.message_id.as_deref() == Some(bare))
-            {
-                newest = newest.max(Some(header.uid));
-            }
-        }
+        let mut headers = imap::fetch_headers(session, &uids).await?;
+        headers.retain(|header| {
+            crate::mime::parse_header_block(&header.header_bytes)
+                .is_ok_and(|parsed| parsed.message_id.as_deref() == Some(bare))
+        });
+        found.append(&mut headers);
     }
-    Ok(newest)
+    Ok(found)
 }
 
 /// Mark a whole folder read on the server through the newest message the

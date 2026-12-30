@@ -1723,3 +1723,228 @@ async fn mail_is_found_where_the_search_skips_message_ids() {
     assert_eq!(inbox, [1, 2, 3], "after new mail came to the archive");
     assert_eq!(read(&world), ["2202:*"]);
 }
+
+/// An account whose message 1 is in Trash here without its UID, as is known of
+/// mail that went there before the folder was read (#2024). The server's Trash
+/// has `there`. `known` is SQL for what else is known here. Message 1 is to be
+/// deleted for good.
+async fn without_uid(there: Vec<Stored>, ways: Ways, known: &'static str) -> World {
+    let world = World::new(1..=3, ways).await;
+    world.server.change(|mailboxes| {
+        *mailboxes.get_mut("Trash").unwrap() = (5000, there);
+    });
+    let seeded = world.core.db.write(move |conn| {
+        conn.execute_batch(
+            "UPDATE messages SET size = 100;
+             UPDATE messages SET folder_id = 3, uid = NULL WHERE uid = 1;",
+        )?;
+        conn.execute_batch(known)?;
+        Ok(())
+    });
+    seeded.await.unwrap();
+    world.perform(ActionKind::DeletePermanently, [1]).await;
+    world.server.commands();
+    world
+}
+
+/// The UIDs of the mail in the server's Trash.
+fn trash_uids(world: &World) -> Vec<u32> {
+    let mail = world.server.mailbox("Trash").into_iter();
+    mail.map(|message| message.uid).collect()
+}
+
+/// Message 1 is no longer listed, and the server's Trash still has `left`.
+async fn assert_deleted(world: &mut World, left: &[u32], case: &str) {
+    world.run().await;
+    assert_eq!(trash_uids(world), left, "{case}");
+    let id = world.mail[&1];
+    let row = world
+        .core
+        .db
+        .read(move |conn| repo::messages::get_row(conn, id));
+    assert!(row.await.unwrap().is_none(), "{case}");
+    let deletion = outcome("delete_permanently", "done", 1);
+    assert!(world.outcomes().await.contains(&deletion), "{case}");
+}
+
+/// Message 1 stays as it is, here and on the server, and is tried again.
+async fn assert_waits(world: &mut World, case: &str) {
+    let before = world.server.mailbox("Trash");
+    world.run().await;
+    assert_eq!(world.server.mailbox("Trash"), before, "{case}");
+    let id = world.mail[&1];
+    let (row, state) = world
+        .core
+        .db
+        .read(move |conn| {
+            let state = conn.query_row(
+                "SELECT state, attempts FROM pending_actions WHERE kind = 'delete_permanently'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )?;
+            Ok((repo::messages::get_row(conn, id)?, state))
+        })
+        .await
+        .unwrap();
+    assert_eq!(row.unwrap().folder_id, Some(TRASH), "{case}");
+    assert_eq!(state, ("pending".into(), 1), "{case}");
+}
+
+fn blind() -> Ways {
+    Ways {
+        searches_headers: false,
+        ..Default::default()
+    }
+}
+
+/// `count` other messages, from the UID 1001 on.
+fn others(count: u32) -> impl Iterator<Item = Stored> {
+    (1001..1001 + count).map(|uid| stored(uid, &format!("{uid}@other.dev"), &[]))
+}
+
+#[tokio::test]
+async fn a_deletion_for_good_looks_for_a_uid_that_is_not_known() {
+    for flags in [&[][..], &["\\Deleted"]] {
+        for ways in [Ways::default(), blind()] {
+            let there = vec![stored(210, &name(1), flags), stored(211, &name(9), &[])];
+            let mut world = without_uid(there, ways, "").await;
+            assert_deleted(&mut world, &[211], "in a small folder").await;
+        }
+    }
+}
+
+/// The message is listed twice here, or another one with its Message-ID has
+/// the UID, also one whose way out of Trash waits.
+#[tokio::test]
+async fn a_deletion_for_good_spares_a_message_that_is_another_one_here() {
+    for known in [
+        "UPDATE messages SET folder_id = 3, uid = 210, message_id = '1@test.dev' WHERE uid = 2;",
+        "UPDATE messages SET folder_id = 3, uid = 210, message_id = NULL WHERE uid = 2;",
+        "UPDATE messages SET folder_id = 4, uid = NULL, message_id = '1@test.dev' WHERE uid = 2;
+         INSERT INTO pending_actions (account_id, kind, message_id, payload, not_before, created_at)
+           SELECT 1, 'move', id, '{\"srcFolderId\":3,\"srcUid\":210,\"targetFolderId\":4}',
+                  9000000000000, 1
+           FROM messages WHERE folder_id = 4;",
+    ] {
+        let mut world = without_uid(vec![stored(210, &name(1), &[])], Ways::default(), known).await;
+        assert_deleted(&mut world, &[210], known).await;
+    }
+}
+
+/// Several messages can have one Message-ID, as those of a script that always
+/// uses the same.
+#[tokio::test]
+async fn a_deletion_for_good_takes_one_of_two_alike_only_if_the_other_is_known() {
+    let two = || vec![stored(210, &name(1), &[]), stored(211, &name(1), &[])];
+    let known =
+        "UPDATE messages SET folder_id = 3, uid = 211, message_id = '1@test.dev' WHERE uid = 2;";
+    let mut world = without_uid(two(), Ways::default(), known).await;
+    assert_deleted(&mut world, &[211], "the other one is known").await;
+
+    let mut world = without_uid(two(), Ways::default(), "").await;
+    assert_waits(&mut world, "nothing is known of the other one").await;
+
+    // Either of them can be the one that is left.
+    for known in [
+        "UPDATE messages SET folder_id = 3, uid = NULL, message_id = '1@test.dev' WHERE uid = 2;",
+        "UPDATE messages SET folder_id = 4, uid = NULL, message_id = '<1@test.dev>' WHERE uid = 2;
+         INSERT INTO pending_actions (account_id, kind, message_id, payload, not_before, created_at)
+           SELECT 1, 'move', id, '{\"srcFolderId\":3,\"targetFolderId\":4}', 9000000000000, 1
+           FROM messages WHERE folder_id = 4;",
+    ] {
+        let one = vec![stored(210, &name(1), &[])];
+        let mut world = without_uid(one, Ways::default(), known).await;
+        assert_waits(&mut world, known).await;
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_for_good_ends_if_the_whole_folder_lacks_the_message() {
+    for other in [name(9), String::new()] {
+        for ways in [Ways::default(), blind()] {
+            let mut world = without_uid(vec![stored(211, &other, &[])], ways, "").await;
+            assert_deleted(&mut world, &[211], "one other message").await;
+        }
+    }
+    let mut world = without_uid(Vec::new(), Ways::default(), "").await;
+    assert_deleted(&mut world, &[], "empty").await;
+
+    // One more than the server tells of.
+    let ways = Ways {
+        concealing: [name(1)].into(),
+        ..Default::default()
+    };
+    let there = vec![stored(210, &name(1), &[]), stored(211, &name(9), &[])];
+    let mut world = without_uid(there, ways, "").await;
+    assert_waits(&mut world, "the server leaves one out").await;
+}
+
+/// A folder of more than a thousand messages isn't looked through whole.
+#[tokio::test]
+async fn a_deletion_for_good_in_a_large_folder_needs_the_search() {
+    let with = |uid: u32| {
+        let mut mail = others(1000).collect::<Vec<_>>();
+        mail.push(stored(uid, &name(1), &[]));
+        mail.sort_unstable_by_key(|message| message.uid);
+        mail
+    };
+    let all = others(1000).map(|message| message.uid).collect::<Vec<_>>();
+    for uid in [210, 4000] {
+        let mut world = without_uid(with(uid), Ways::default(), "").await;
+        assert_deleted(&mut world, &all, "found by the search").await;
+        // Older mail could have the Message-ID too.
+        let mut world = without_uid(with(uid), blind(), "").await;
+        assert_waits(&mut world, "not found by the search").await;
+    }
+    for ways in [Ways::default(), blind()] {
+        let mut world = without_uid(others(1001).collect(), ways, "").await;
+        assert_waits(&mut world, "not there").await;
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_for_good_without_a_message_id_waits() {
+    for known in [
+        "UPDATE messages SET message_id = NULL WHERE folder_id = 3;",
+        "UPDATE messages SET message_id = '' WHERE folder_id = 3;",
+    ] {
+        let mut world = without_uid(vec![stored(210, "", &[])], Ways::default(), known).await;
+        assert_waits(&mut world, known).await;
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_for_good_compares_what_is_known_of_the_message() {
+    let dated = |internal_date| Ways {
+        internal_date,
+        ..Default::default()
+    };
+    let known = "UPDATE messages SET size = NULL, internal_date = 1000 WHERE folder_id = 3;";
+    let there = || vec![stored(210, &name(1), &[])];
+    let mut world = without_uid(there(), dated(Some("01-Jan-1970 00:00:01 +0000")), known).await;
+    assert_deleted(&mut world, &[], "the date fits").await;
+    for date in [None, Some("01-Jan-1970 00:00:02 +0000")] {
+        let mut world = without_uid(there(), dated(date), known).await;
+        assert_waits(&mut world, "another date").await;
+    }
+    let known = "UPDATE messages SET size = 99 WHERE folder_id = 3;";
+    let mut world = without_uid(there(), Ways::default(), known).await;
+    assert_waits(&mut world, "another size").await;
+    let known = "UPDATE folders SET uidvalidity = 6 WHERE id = 3;";
+    let mut world = without_uid(there(), Ways::default(), known).await;
+    assert_waits(&mut world, "another UIDVALIDITY").await;
+}
+
+/// A sync or a search can learn the UID while the folder is looked through.
+#[tokio::test]
+async fn a_message_whose_uid_became_known_is_not_forgotten() {
+    let world = without_uid(Vec::new(), Ways::default(), "").await;
+    let id = world.mail[&1];
+    let found = world.core.db.write(move |conn| {
+        conn.execute("UPDATE messages SET uid = 210 WHERE id = ?1", [id])?;
+        Ok(())
+    });
+    found.await.unwrap();
+    assert!(super::super::forget_gone(&world.ctx, id).await.is_err());
+    assert_eq!(world.here().await[&1], (TRASH, Some(210)));
+}

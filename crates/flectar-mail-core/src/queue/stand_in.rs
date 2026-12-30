@@ -55,6 +55,10 @@ pub(super) struct Ways {
     pub(super) skipping: BTreeSet<String>,
     /// Messages it copies, but doesn't mark, and says nothing of.
     pub(super) keeping: BTreeSet<String>,
+    /// Messages it says nothing of when it is asked about several.
+    pub(super) concealing: BTreeSet<String>,
+    /// When it got its mail (INTERNALDATE), if it says so.
+    pub(super) internal_date: Option<&'static str>,
     /// Whether it does anything when it expunges.
     pub(super) expunges: bool,
     /// It carries out the next command that starts this way, and is gone
@@ -79,6 +83,8 @@ impl Default for Ways {
             refusing: BTreeSet::new(),
             skipping: BTreeSet::new(),
             keeping: BTreeSet::new(),
+            concealing: BTreeSet::new(),
+            internal_date: None,
             expunges: true,
             gone_after: None,
             answers_late: None,
@@ -331,14 +337,24 @@ fn respond(
         let named = named(set, messages);
         let mut out = String::new();
         for (index, message) in messages.iter().enumerate() {
-            if named.contains(&message.uid) {
+            if named.contains(&message.uid)
+                && (named.len() == 1 || !is_in(&ways.concealing, message))
+            {
+                let date = ways
+                    .internal_date
+                    .map(|date| format!(" INTERNALDATE \"{date}\""))
+                    .unwrap_or_default();
                 let name = match message.message_id.as_str() {
                     "" => String::new(),
                     id => format!("Message-ID: <{id}>\r\n"),
                 };
-                let header = format!("{name}Subject: Plans\r\n\r\n");
+                let subject = match command.contains("(MESSAGE-ID)") {
+                    true => "",
+                    false => "Subject: Plans\r\n",
+                };
+                let header = format!("{name}{subject}\r\n");
                 out += &format!(
-                    "* {} FETCH (UID {} FLAGS ({}) RFC822.SIZE {} BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT)] {{{}}}\r\n{header})\r\n",
+                    "* {} FETCH (UID {} FLAGS ({}) RFC822.SIZE {}{date} BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT)] {{{}}}\r\n{header})\r\n",
                     index + 1,
                     message.uid,
                     message.flags.join(" "),

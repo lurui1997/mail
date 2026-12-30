@@ -2985,6 +2985,51 @@ pub fn by_uids(
     Ok(found)
 }
 
+/// The UIDs under which messages here other than `id` are in the folder
+/// `folder_id` on the server, as far as they are among `uids`. None stands for
+/// one without a UID that has the Message-ID `bare` too. A message whose move
+/// out of the folder waits is still there.
+pub fn others_named(
+    conn: &Connection,
+    folder_id: i64,
+    id: i64,
+    bare: &str,
+    uids: &[u32],
+) -> Result<Vec<Option<u32>>> {
+    let mut statement = conn.prepare(
+        "WITH there(uid, message_id) AS (
+           SELECT uid, message_id FROM messages WHERE folder_id = ?1 AND id <> ?2
+           UNION ALL
+           SELECT json_extract(a.payload, '$.srcUid'), m.message_id
+           FROM pending_actions a JOIN messages m ON m.id = a.message_id
+           WHERE a.account_id = (SELECT account_id FROM folders WHERE id = ?1)
+             AND a.state IN ('pending', 'inflight')
+             AND a.kind IN ('archive', 'unarchive', 'trash', 'spam', 'not_spam', 'move')
+             AND json_extract(a.payload, '$.srcFolderId') = ?1 AND m.id <> ?2)
+         SELECT uid FROM there
+         WHERE uid IN (SELECT value FROM json_each(?4))
+            OR (COALESCE(uid, 0) <= 0 AND trim(message_id, '<>') = ?3)",
+    )?;
+    let uids = serde_json::to_string(uids).unwrap_or_default();
+    let others = statement.query_map(params![folder_id, id, bare, uids], |row| {
+        let uid = row.get::<_, Option<i64>>(0)?;
+        Ok(uid
+            .and_then(|uid| u32::try_from(uid).ok())
+            .filter(|uid| *uid > 0))
+    })?;
+    Ok(others.collect::<rusqlite::Result<_>>()?)
+}
+
+/// When the server got the message, in milliseconds, if that is known.
+pub fn internal_date(conn: &Connection, id: i64) -> Result<Option<i64>> {
+    let date = conn.query_row(
+        "SELECT internal_date FROM messages WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    );
+    Ok(date.optional()?.flatten())
+}
+
 pub fn max_uid_in_folder(conn: &Connection, folder_id: i64) -> Result<i64> {
     Ok(conn.query_row(
         "SELECT COALESCE(MAX(uid), 0) FROM messages WHERE folder_id = ?1",

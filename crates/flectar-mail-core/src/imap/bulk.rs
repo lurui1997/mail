@@ -188,14 +188,21 @@ pub struct Named {
 /// The messages that the selected mailbox has from the UID `first` on, in the
 /// order of their UIDs.
 pub async fn uid_fetch_message_ids(session: &mut Session, first: u32) -> Result<Vec<Named>> {
-    fetch_message_ids(session, first, METADATA_TIMEOUT).await
+    let mail = fetch_message_ids(session, first, METADATA_TIMEOUT).await?;
+    let stays = mail.into_iter().filter(|message| !message.deleted);
+    Ok(stays.map(|message| message.named).collect())
 }
 
-async fn fetch_message_ids(
-    session: &mut Session,
-    first: u32,
-    time: Duration,
-) -> Result<Vec<Named>> {
+/// What a server says of a message that is asked for its Message-ID.
+struct Told {
+    named: Named,
+    /// It awaits expunge.
+    deleted: bool,
+    /// The answer had a header that could be read.
+    header: bool,
+}
+
+async fn fetch_message_ids(session: &mut Session, first: u32, time: Duration) -> Result<Vec<Told>> {
     with_deadline("UID FETCH Message-IDs", time, async {
         let mut found = Vec::new();
         uid_fetch_checked(
@@ -205,26 +212,33 @@ async fn fetch_message_ids(
             command_error,
             |uid, attributes| {
                 // The star is the last message, even if that is before `first`.
-                if uid >= first && !fetched_flags(attributes).deleted {
-                    let header = fetched_header(attributes).unwrap_or_default();
-                    let parsed = crate::mime::parse_header_block(header);
-                    found.push(Named {
-                        uid,
-                        message_id: parsed.ok().and_then(|parsed| parsed.message_id),
-                        size: fetched_size(attributes),
+                if uid >= first {
+                    let header = fetched_header(attributes);
+                    // Without a Message-ID there is only the empty line.
+                    let none = header.is_some_and(|header| header.trim_ascii().is_empty());
+                    let parsed =
+                        header.and_then(|header| crate::mime::parse_header_block(header).ok());
+                    found.push(Told {
+                        header: none || parsed.is_some(),
+                        named: Named {
+                            uid,
+                            message_id: parsed.and_then(|parsed| parsed.message_id),
+                            size: fetched_size(attributes),
+                        },
+                        deleted: fetched_flags(attributes).deleted,
                     });
                 }
             },
         )
         .await?;
-        found.sort_unstable_by_key(|message| message.uid);
+        found.sort_unstable_by_key(|message| message.named.uid);
         Ok(found)
     })
     .await
 }
 
-/// As [`uid_fetch_message_ids`], for the newest `most` of the `exists`
-/// messages in the selected mailbox.
+/// The newest `most` of the `exists` messages in the selected mailbox, with
+/// those that await expunge. One whose header didn't come is left out.
 pub async fn uid_fetch_newest_message_ids(
     session: &mut Session,
     exists: u32,
@@ -241,10 +255,14 @@ pub async fn uid_fetch_newest_message_ids(
             .await?
         }
     };
-    match first {
-        Some(first) => fetch_message_ids(session, first, time_for(most as usize)).await,
-        None => Ok(Vec::new()),
-    }
+    let Some(first) = first else {
+        return Ok(Vec::new());
+    };
+    let mail = fetch_message_ids(session, first, time_for(most as usize)).await?;
+    let known = mail.into_iter().filter(|message| message.header);
+    let mut known = known.map(|message| message.named).collect::<Vec<_>>();
+    known.dedup_by_key(|message| message.uid);
+    Ok(known)
 }
 
 /// How a command that moved or copied messages went.
