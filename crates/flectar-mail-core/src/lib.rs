@@ -9061,6 +9061,9 @@ impl Core {
         Ok(())
     }
 
+    /// Deletes a folder with the folders and mail in it. While mail is still on
+    /// its way out of there, nothing is deleted (see
+    /// [`CoreError::MailIsLeaving`]).
     pub async fn delete_folder(&self, folder_id: i64) -> Result<()> {
         self.credentials.ask_again();
         let folder = self
@@ -9083,12 +9086,17 @@ impl Core {
         let mut tree = self
             .db
             .read(move |conn| {
-                Ok(repo::folders::list(conn, Some(account_id))?
+                let tree = repo::folders::list(conn, Some(account_id))?
                     .into_iter()
                     .filter(|candidate| {
                         candidate.id == folder_id || candidate.path.starts_with(&prefix)
                     })
-                    .collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                let ids = tree.iter().map(|folder| folder.id).collect();
+                if repo::actions::mail_is_leaving(conn, account_id, &ids)? {
+                    return Err(CoreError::MailIsLeaving);
+                }
+                Ok(tree)
             })
             .await?;
         tree.sort_by_key(|candidate| std::cmp::Reverse(candidate.path.len()));
