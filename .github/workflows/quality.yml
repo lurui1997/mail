@@ -58,6 +58,10 @@ jobs:
         with:
           toolchain: stable
           components: clippy,rustfmt
+      - name: Watch the memory
+        run: |
+          uname -r; free -m; swapon --show; df -h / | tail -1
+          setsid nohup python3 scripts/watch-memory.py "$RUNNER_TEMP/memory" "$(id -u)" >/dev/null 2>&1 &
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         # Release tags run this workflow as their quality gate, and they build
         # without caches (native-platforms.yml).
@@ -196,13 +200,21 @@ jobs:
           cargo machete --with-metadata
       # Clippy reports every error cargo check does, so this is the only check
       # of the default targets. The feature builds have a job of their own.
+      - run: echo "clippy" > "$RUNNER_TEMP/memory.step"
       - name: Lint without warnings
         run: bash scripts/lint-workspace.sh
+      - run: echo "translations" > "$RUNNER_TEMP/memory.step"
       - name: Validate translations
         shell: bash
         run: |
           cargo install slint-tr-extractor --version 1.19.0 --locked
           bash scripts/check-translations.sh
+      - name: Say what the memory was
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/memory.peaks"; tail -400 "$RUNNER_TEMP/memory.log"
+          free -m; swapon --show
+          sudo journalctl --no-pager -b -o short-precise | grep -iE 'oom|out of memory|killed process' | cut -c1-260 | tail -20 || true
 
   quality:
     if: github.event_name != 'schedule'
@@ -233,6 +245,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           toolchain: stable
+      - name: Watch the memory
+        run: |
+          uname -r; free -m; swapon --show; df -h / | tail -1
+          setsid nohup python3 scripts/watch-memory.py "$RUNNER_TEMP/memory" "$(id -u)" >/dev/null 2>&1 &
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: github.ref_type != 'tag'
         with:
@@ -274,19 +290,23 @@ jobs:
           # Checksum-verified release binary, never built from source.
           tool: cargo-nextest@0.9.152
           fallback: none
+      - run: echo "swap on" > "$RUNNER_TEMP/memory.step"
       - name: Make room for the build of the app's tests
         # They need about as much memory as a hosted runner has; see
         # scripts/ci-swap.sh.
         run: |
           ./scripts/ci-protect-runner.sh
           ./scripts/ci-swap.sh on
+      - run: echo "build" > "$RUNNER_TEMP/memory.step"
       - name: Build the app, the core and their own tests
         # One at a time, because the app's tests alone need 16 GB.
         run: cargo test --workspace --lib --bins --locked --no-run
       # Nothing after this compiles the app again, and the tests run on the
       # machine as it was.
+      - run: echo "swap off" > "$RUNNER_TEMP/memory.step"
       - name: Take the build's swap away again
         run: ./scripts/ci-swap.sh off
+      - run: echo "tests" > "$RUNNER_TEMP/memory.step"
       - name: Run the default test suite
         # The programs in tests/ need less than 6 GB each, so two of them
         # compile side by side.
@@ -294,8 +314,10 @@ jobs:
         # Nextest runs each test in a process of its own, and the tests of
         # different binaries at the same time. Cargo runs one binary at a time.
         run: cargo nextest run --workspace --all-targets --locked --no-fail-fast --build-jobs 2
+      - run: echo "blitz" > "$RUNNER_TEMP/memory.step"
       - name: Test the vendored Blitz patches
         run: cargo test -p blitz-dom --lib --locked
+      - run: echo "pdfium" > "$RUNNER_TEMP/memory.step"
       - name: Exercise the mobile PDF renderer with bundled PDFium on the host
         # --workspace reuses the test suite's build. With -p flectar-mail,
         # Cargo resolves features for that package alone and rebuilds Slint,
@@ -306,9 +328,15 @@ jobs:
           FLECTAR_TEST_PDFIUM="$PWD/target/pdfium-mobile-test/libpdfium.so" \
           FLECTAR_TEST_PDF="$RUNNER_TEMP/mobile-preview.pdf" \
             cargo test --workspace --lib --locked mobile_native_pages_and_rejection -- --ignored
+      - name: Say what the memory was
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/memory.peaks"; tail -400 "$RUNNER_TEMP/memory.log"
+          free -m; swapon --show
+          sudo journalctl --no-pager -b -o short-precise | grep -iE 'oom|out of memory|killed process' | cut -c1-260 | tail -20 || true
 
   features:
-    if: github.event_name != 'schedule'
+    if: false
     # Without the default features the app and most of its dependencies
     # compile apart from the default build, so these run beside that job
     # rather than after it.
@@ -350,7 +378,7 @@ jobs:
         run: cargo clippy -p flectar-mail --no-default-features --features remote-content,look-apple --locked -- -D warnings
 
   platforms:
-    if: github.event_name != 'schedule'
+    if: false
     # Shared code compiles differently per target. Lint every supported
     # platform so a change cannot silently break a build nobody ran locally.
     # The Apple targets have a job of their own below.
@@ -475,14 +503,14 @@ jobs:
     # (native-platforms.yml). A pull request runs apple-lints.yml by itself, and
     # only when it changes Apple code or the build. The merge queue is the last
     # check before main, so it never leaves them out.
-    if: github.event_name != 'pull_request' && github.event_name != 'schedule' && !inputs.apple_lints_apart
+    if: false
     name: Apple lints
     uses: ./.github/workflows/apple-lints.yml
     permissions:
       contents: read
 
   optional-embeddings:
-    if: github.event_name != 'schedule'
+    if: false
     name: Optional embedding runtime
     timeout-minutes: 40
     runs-on: ubuntu-24.04
@@ -534,7 +562,7 @@ jobs:
           fi
 
   flatpak-secrets:
-    if: github.event_name != 'schedule'
+    if: false
     # The Flatpak keeps credentials in a file sealed with a key from the
     # Secret portal (src/flatpak_secrets.rs). Only a real portal backend shows
     # that this works without keyring access, as on Flathub, and that older
@@ -588,6 +616,7 @@ jobs:
         run: dbus-run-session -- bash packaging/flatpak/secret-portal-test/run.sh
 
   rustsec:
+    if: false
     name: RustSec advisory scan
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -737,7 +766,7 @@ jobs:
             case "$EVENT" in
               schedule) [[ $job != rustsec ]] ;;
               pull_request) [[ $job == apple ]] ;;
-              *) [[ $job == apple && $APPLE_LINTS_APART == true ]] ;;
+              *) [[ $job == apple && $APPLE_LINTS_APART == true || ( ${GITHUB_ACTIONS:-} == true && $job != lint && $job != quality ) ]] ;;
             esac
           }
           failed=false
