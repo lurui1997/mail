@@ -230,6 +230,58 @@ fn maildir_deliveries_and_mailboxes_can_share_a_folder_in_an_archive() {
 }
 
 #[test]
+fn an_empty_mailbox_makes_no_maildir_of_the_folder_around_it() {
+    for name in ["new", "cur"] {
+        let export = tempfile::tempdir().unwrap();
+        let root = export.path();
+        write(&root.join(name).join("Empty.mbox"), "");
+        write(&root.join(name).join("Bare"), "");
+        write(
+            &root.join("tmp/Work.mbox"),
+            mbox(&[message("a", "One", "")]),
+        );
+        assert_eq!(paths(&scan_folder(root).unwrap()), ["tmp", "tmp/Work"]);
+    }
+}
+
+#[test]
+fn an_empty_delivery_is_no_message_and_leaves_the_maildir_one() {
+    let store = tempfile::tempdir().unwrap();
+    let root = store.path();
+    let lost = "cur/1700000000.M1.host:2,S";
+    write(&root.join(lost), "");
+    write(
+        &root.join("tmp/partial.eml"),
+        message("a", "Still being written", ""),
+    );
+    write(
+        &root.join(".Sent/cur/1700000001.M2.host:2,S"),
+        message("b", "One", ""),
+    );
+    let source = scan_folder(root).unwrap();
+    assert_eq!(source.folders.len(), 2);
+    assert!(source.folders[0].parts.is_empty());
+    assert!(source.folders[1].path.ends_with(&["Sent".to_owned()]));
+    assert_eq!(source.folders[1].parts.len(), 1);
+}
+
+#[test]
+fn a_file_named_as_one_message_is_one_beside_deliveries_too() {
+    let store = tempfile::tempdir().unwrap();
+    let root = store.path();
+    // Some programs save a message with the line that starts one in a mailbox.
+    for name in ["new/Saved.eml", "cur/Saved.MSG"] {
+        write(&root.join(name), mbox(&[message("a", "One", "")]));
+    }
+    let source = scan_folder(root).unwrap();
+    assert_eq!(source.folders.len(), 1);
+    assert!(matches!(
+        source.folders[0].parts.as_slice(),
+        [Part::Message(_), Part::Message(_)]
+    ));
+}
+
+#[test]
 fn chosen_files_and_archives_are_recognized_by_their_content() {
     let folder = tempfile::tempdir().unwrap();
     let mbox_path = folder.path().join("export");
