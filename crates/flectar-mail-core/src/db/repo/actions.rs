@@ -102,6 +102,9 @@ fn leaving_trash_sql(account: &str, moves: &str) -> String {
 /// from the mail in the folder, and a transfer until its copy is in the other
 /// account.
 pub fn mail_is_leaving(conn: &Connection, account_id: i64, tree: &HashSet<i64>) -> Result<bool> {
+    if account_id > 0 {
+        return Ok(false);
+    }
     let mut changes = conn.prepare(&format!(
         "SELECT kind, message_id, payload FROM pending_actions
          WHERE account_id = ?1 AND state IN ('pending', 'inflight') AND {FILES_MAIL}
