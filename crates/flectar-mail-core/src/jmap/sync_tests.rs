@@ -10691,6 +10691,8 @@ async fn smaller_jmap_calendar_pages_last_through_a_listing_that_starts_over() {
         query_pages(&mock, "CalendarEvent/query"),
         [(0, 4), (4, 4), (4, 2), (0, 2), (2, 2), (4, 2), (6, 2)]
     );
+    // Whether events came or went takes no smaller page, as none come along.
+    assert_eq!(most_changes(&mock, "CalendarEvent/changes"), [4]);
     assert_eq!(shown_events(&ctx).await.len(), 8);
     mock.task.abort();
 }
