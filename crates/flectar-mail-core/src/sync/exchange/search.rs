@@ -52,6 +52,9 @@ pub(super) struct Request {
     pub(super) tree: Expr,
     pub(super) cursor: Box<ServerSearchCursor>,
     pub(super) limit: usize,
+    /// An agent asked for it, so a search that waits goes before its further
+    /// pages.
+    pub(super) for_agent: bool,
     /// When it stops going on to further pages.
     pub(super) until: Instant,
     pub(super) complete: oneshot::Sender<std::result::Result<ServerHits, String>>,
@@ -66,10 +69,14 @@ pub(super) async fn run(ctx: SyncCtx, config: AccountConfig, mut asked: mpsc::Re
             tree,
             cursor,
             limit,
+            for_agent,
             until,
             complete,
         } = request;
         let goes_on = || !complete.is_closed();
+        // Agents ask for one search at a time (see `AccountHandle::agent_turn`),
+        // so one that waits meanwhile is the user's.
+        let stops = || Instant::now() >= until || for_agent && !asked.is_empty();
         if !goes_on() {
             continue;
         }
@@ -79,7 +86,7 @@ pub(super) async fn run(ctx: SyncCtx, config: AccountConfig, mut asked: mpsc::Re
             None => large_step(async {
                 let client = body_client(&ctx, &config, &mut client).await?;
                 search_server(
-                    &ctx, &config, client, &tree, &cursor, limit, until, &mut found, &goes_on,
+                    &ctx, &config, client, &tree, &cursor, limit, &stops, &mut found, &goes_on,
                 )
                 .await
             })
@@ -146,8 +153,8 @@ pub(super) fn wanted(tree: &Expr, item: &Item, role: Option<&str>) -> bool {
 /// as their headers, and the ones kept here already that it passes. Bodies
 /// come when opened. It passes over what is in the folders that `cursor` leaves
 /// out. It ends before its next page, with nothing, once nobody waits for it,
-/// which `goes_on` tells, and with what it has at `until`, or when the server
-/// asks the account to wait.
+/// which `goes_on` tells, and with what it has once `stops` says so, or when
+/// the server asks the account to wait.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn search_server(
     ctx: &SyncCtx,
@@ -156,7 +163,7 @@ pub(super) async fn search_server(
     tree: &Expr,
     cursor: &ServerSearchCursor,
     limit: usize,
-    until: Instant,
+    stops: &(dyn Fn() -> bool + Sync),
     found: &mut Found,
     goes_on: &(dyn Fn() -> bool + Sync),
 ) -> Result<ServerHits> {
@@ -221,7 +228,7 @@ pub(super) async fn search_server(
             break;
         }
         // Each search gets a page further, however slow the server is.
-        if turn > 0 && Instant::now() >= until {
+        if turn > 0 && stops() {
             break;
         }
         let link = at.page_token.as_deref().filter(|link| !link.is_empty());

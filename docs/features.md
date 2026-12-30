@@ -2402,6 +2402,8 @@ accounts it couldn't search, such as Exchange Server and POP3 accounts, mail
 kept only on this device, and accounts that are offline or wait for you to sign
 in. Together agents can search the servers 10 times a minute, and each account
 does one of their searches at a time. A message you open doesn't wait for them.
+Nor does your own **Search on server**, except on an Outlook account, where it
+waits for one page of theirs at most.
 On a Gmail account they also leave you a part of what Google lets the account
 ask for in a minute, and tell the agent to try again later. How long a search
 takes, or a page without messages, can still hint to an agent that hidden mail
