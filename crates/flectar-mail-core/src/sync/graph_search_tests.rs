@@ -102,7 +102,7 @@ async fn search_while(
         &tree,
         cursor,
         limit,
-        until,
+        &|| tokio::time::Instant::now() >= until,
         &mut found,
         goes_on,
     )
@@ -692,8 +692,9 @@ async fn opening_mail_does_not_wait_for_a_search() {
     let (complete, mut found) = oneshot::channel();
     tx.send(PriorityFetchCmd::Search {
         tree: crate::search::parse("plan").tree.unwrap(),
-        cursor: ServerSearchCursor::default(),
+        cursor: Box::default(),
         limit: 10,
+        for_agent: true,
         complete,
     })
     .await
@@ -711,6 +712,103 @@ async fn opening_mail_does_not_wait_for_a_search() {
     assert!(opened.is_err());
     assert!(found.try_recv().is_err());
     actor.abort();
+}
+
+/// What a search looks for, by whom, in a worker's queue with others.
+async fn ask(
+    worker: &mpsc::Sender<PriorityFetchCmd>,
+    query: &str,
+    cursor: ServerSearchCursor,
+    for_agent: bool,
+) -> oneshot::Receiver<std::result::Result<ServerHits, String>> {
+    let (complete, answer) = oneshot::channel();
+    let search = PriorityFetchCmd::Search {
+        tree: crate::search::parse(query).tree.unwrap(),
+        cursor: Box::new(cursor),
+        limit: 10,
+        for_agent,
+        complete,
+    };
+    worker.send(search).await.unwrap();
+    answer
+}
+
+/// What each search asked the server for, once the account had its first
+/// sync: the word it looks for, or the page it goes on with.
+fn asked_in_turn(requests: &[crate::graph::test_server::Request]) -> Vec<&'static str> {
+    let requests = requests.iter().skip(5);
+    requests
+        .map(|request| {
+            let has = |part| request.path.contains(part);
+            match () {
+                () if has("skiptoken=2") => "second",
+                () if has("skiptoken=3") => "third",
+                () if has("sent") => "older",
+                () if has("report") => "report",
+                () => "plan",
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_users_search_goes_before_the_further_pages_of_an_agent() {
+    let third = SECOND.replace("skiptoken=2", "skiptoken=3");
+    let mut f = searched(vec![
+        page(Some(SECOND), vec![listed("a", "old", 90)]),
+        page(None, vec![listed("mine", "old", 95)]),
+        page(None, vec![]),
+        page(Some(&third), vec![listed("b", "old", 100)]),
+        page(None, vec![listed("c", "old", 110)]),
+        page(None, vec![]),
+    ])
+    .await;
+    let (tx, rx) = mpsc::channel(4);
+    // Both are in the queue when the worker starts.
+    let agent = ask(&tx, "plan", ServerSearchCursor::default(), true).await;
+    let user = ask(&tx, "report", ServerSearchCursor::default(), false).await;
+    let actor = tokio::spawn(body_actor(f.ctx.clone(), f.config.clone(), rx));
+
+    let user = user.await.unwrap().unwrap();
+    assert_eq!(found(&f, &user).await, ["mine"]);
+    assert!(user.next.is_none());
+    // The agent keeps what it had by then, and goes on from there.
+    let first = agent.await.unwrap().unwrap();
+    assert_eq!(found(&f, &first).await, ["a"]);
+    let next = first.next.expect("the search told no place to go on from");
+    let rest = ask(&tx, "plan", next, true).await.await.unwrap().unwrap();
+    assert_eq!(found(&f, &rest).await, ["b", "c"]);
+    assert!(rest.next.is_none());
+
+    actor.abort();
+    let requests = f._server.finish().await;
+    let turns = ["plan", "report", "older", "second", "third", "older"];
+    assert_eq!(asked_in_turn(&requests), turns);
+}
+
+#[tokio::test]
+async fn the_users_search_makes_way_for_no_other() {
+    let mut f = searched(vec![
+        page(Some(SECOND), vec![listed("a", "old", 90)]),
+        page(None, vec![listed("b", "old", 100)]),
+        page(None, vec![]),
+        page(None, vec![]),
+    ])
+    .await;
+    let (tx, rx) = mpsc::channel(4);
+    let user = ask(&tx, "plan", ServerSearchCursor::default(), false).await;
+    let agent = ask(&tx, "report", ServerSearchCursor::default(), true).await;
+    let actor = tokio::spawn(body_actor(f.ctx.clone(), f.config.clone(), rx));
+    let user = user.await.unwrap().unwrap();
+    assert_eq!(found(&f, &user).await, ["a", "b"]);
+    assert!(user.next.is_none());
+    assert!(agent.await.unwrap().unwrap().next.is_none());
+    actor.abort();
+    let requests = f._server.finish().await;
+    assert_eq!(
+        asked_in_turn(&requests),
+        ["plan", "second", "older", "report"]
+    );
 }
 
 #[tokio::test]
@@ -796,8 +894,9 @@ async fn a_search_waits_when_the_server_asks_and_reports_a_refusal() {
         let (complete, answer) = oneshot::channel();
         tx.send(PriorityFetchCmd::Search {
             tree: crate::search::parse("plan").tree.unwrap(),
-            cursor: ServerSearchCursor::default(),
+            cursor: Box::default(),
             limit: 10,
+            for_agent: false,
             complete,
         })
         .await

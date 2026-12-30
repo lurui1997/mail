@@ -12,7 +12,7 @@ use super::body_failures::BodyFailure;
 use super::engine::{
     PauseEnd, PriorityFetchCmd, SERVER_SEARCH_PAGES, ServerHits, SyncCmd, SyncCtx, caught_up,
     check_interval, current_settings, note_limit, set_state, set_state_error, wait_for_turn,
-    wait_out_pause,
+    wait_out_pause, while_awaited,
 };
 use super::{drop_agent_save, pacing};
 use crate::db::repo::{self, messages::NewMessage};
@@ -43,7 +43,7 @@ mod stand_in;
 mod versions;
 
 use changes::Labels;
-use filing::LabelMap;
+use filing::{HiddenLabels, LabelMap};
 use history::History;
 
 const GMAIL_API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -529,6 +529,39 @@ impl GmailApi {
         }
         let next = gmail_page_token(&response)?;
         Ok((messages, next))
+    }
+
+    /// The ids on a page of up to `size` messages that Gmail finds for
+    /// `query`, only those with `label` if one is given, with the mailbox API
+    /// at `base`, and where the next page starts.
+    async fn search_page(
+        &self,
+        base: &str,
+        query: &str,
+        size: usize,
+        label: Option<&str>,
+        page_token: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        let mut url = format!("{base}/messages?maxResults={size}&q={}", urlencode(query));
+        if let Some(label) = label {
+            // Without this, Gmail can leave out mail in Spam and Trash.
+            url.push_str("&includeSpamTrash=true&labelIds=");
+            url.push_str(&urlencode(label));
+        }
+        if let Some(token) = page_token {
+            url.push_str("&pageToken=");
+            url.push_str(&urlencode(token));
+        }
+        let response = self.get_json(&url, cost::MESSAGES_LIST).await?;
+        let ids = response
+            .get("messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message.get("id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        Ok((ids, gmail_page_token(&response)?))
     }
 
     /// Find a previously accepted send by its stable RFC 5322 Message-ID. This
@@ -2355,6 +2388,13 @@ struct ParsedResource {
     raw_headers: Vec<u8>,
 }
 
+/// The ids of the labels that a message has on Gmail.
+fn label_ids(value: &Value) -> impl Iterator<Item = String> {
+    let labels = value.get("labelIds").and_then(Value::as_array);
+    let labels = labels.into_iter().flatten().filter_map(Value::as_str);
+    labels.map(str::to_owned)
+}
+
 fn parse_resource(value: &Value) -> Result<ParsedResource> {
     let provider_id = required_string(value, "id")?.to_owned();
     let thread_id = required_string(value, "threadId")?.to_owned();
@@ -2397,14 +2437,7 @@ fn parse_resource(value: &Value) -> Result<ParsedResource> {
     Ok(ParsedResource {
         provider_id,
         thread_id,
-        labels: value
-            .get("labelIds")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
+        labels: label_ids(value).collect(),
         headers,
         internal_date,
         size: value.get("sizeEstimate").and_then(Value::as_i64),
@@ -3503,17 +3536,7 @@ struct HydratedBody {
 /// original when it carries a message its body shows (#455). Gmail's parts
 /// don't say which message a part belongs to, so such a message is read the
 /// way mail of every other kind of account is, and its files come from the
-/// original kept here.
-async fn hydrate(
-    ctx: &SyncCtx,
-    config: &AccountConfig,
-    api: &GmailApi,
-    resource: &Value,
-) -> Result<HydratedBody> {
-    hydrate_at(ctx, config, api, GMAIL_API, resource, true).await
-}
-
-/// [`hydrate`] with the mailbox API at `base`.
+/// original kept here. The mailbox API is at `base`.
 ///
 /// `asked` is whether someone waits for the message. Gmail converts text to
 /// UTF-8 by the encoding it names, so what names a wrong one, or none, can
@@ -4116,6 +4139,17 @@ async fn hydrate_thread(
     api: &GmailApi,
     provider_thread_id: &str,
 ) -> Result<Vec<i64>> {
+    hydrate_thread_at(ctx, config, api, GMAIL_API, provider_thread_id).await
+}
+
+/// [`hydrate_thread`] with the mailbox API at `base`.
+async fn hydrate_thread_at(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    api: &GmailApi,
+    base: &str,
+    provider_thread_id: &str,
+) -> Result<Vec<i64>> {
     // Uploads, sends and passes go on beside this and never wait for it, so
     // the list can be older than what is here once it comes.
     let account_id = config.id;
@@ -4127,7 +4161,7 @@ async fn hydrate_thread(
         .into_iter()
         .filter_map(|(_, gm_msgid)| gm_msgid)
         .collect();
-    let mut thread = api.thread(provider_thread_id, true).await?;
+    let mut thread = api.thread_at(base, provider_thread_id, true).await?;
     let resources = thread
         .get_mut("messages")
         .and_then(Value::as_array_mut)
@@ -4156,7 +4190,7 @@ async fn hydrate_thread(
             continue;
         }
         let body = async {
-            let body = hydrate(ctx, config, api, &resource).await?;
+            let body = hydrate_at(ctx, config, api, base, &resource, true).await?;
             store_hydrated_body(ctx, config, provider_message_id, body).await
         };
         let thread_ids = match body.await {
@@ -6628,9 +6662,10 @@ async fn answer_reader_command(
             tree,
             cursor,
             limit,
-            complete,
+            for_agent,
+            mut complete,
         } => {
-            let result = while_not_paused(ctx, config.id, || {
+            let search = while_not_paused(ctx, config.id, || {
                 search_server(
                     ctx,
                     config,
@@ -6639,16 +6674,22 @@ async fn answer_reader_command(
                     &tree,
                     &cursor,
                     limit,
+                    for_agent,
                 )
-            })
-            .await;
-            let _ = complete.send(result);
+            });
+            if let Some(result) = while_awaited(&mut complete, search).await {
+                let _ = complete.send(result);
+            }
         }
         PriorityFetchCmd::Body(_) => {}
     }
 }
 
-async fn run_reader(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<PriorityFetchCmd>) {
+pub(super) async fn run_reader(
+    ctx: SyncCtx,
+    config: AccountConfig,
+    mut rx: mpsc::Receiver<PriorityFetchCmd>,
+) {
     let account_id = config.id;
     let api = match GmailApi::new(ctx.clone(), config.clone()) {
         Ok(api) => api,
@@ -6798,7 +6839,10 @@ async fn read_bodies<F, Fut>(
 /// endpoint): the newest `limit` messages it finds that aren't kept here,
 /// which are fetched as their headers and kept, and the ones kept here
 /// already that it passes. Gmail's pages are taken whole. Bodies come when
-/// opened.
+/// opened. Mail in a folder that `cursor` leaves out isn't kept. A search
+/// `for_agent` stops where it would take of the quota that is kept for the user
+/// (see [`cost::CHANGES_MINUTE`]).
+#[allow(clippy::too_many_arguments)]
 async fn search_server(
     ctx: &SyncCtx,
     config: &AccountConfig,
@@ -6807,32 +6851,50 @@ async fn search_server(
     tree: &crate::search::Expr,
     cursor: &ServerSearchCursor,
     limit: usize,
+    for_agent: bool,
 ) -> Result<ServerHits> {
     let (base, batch) = endpoints;
-    let query = crate::search::server::gmail(tree);
+    // Whether there is room for one more page and the metadata of all that is
+    // `missing` then.
+    let has_room = |missing: usize| {
+        let messages = u32::try_from(missing + limit).unwrap_or(u32::MAX);
+        let units = messages.saturating_mul(cost::MESSAGES_GET);
+        !for_agent
+            || api
+                .short_of_room(units.saturating_add(cost::MESSAGES_LIST))
+                .is_none()
+    };
+    if !has_room(0) {
+        return Ok(ServerHits {
+            message_ids: Vec::new(),
+            next: Some(cursor.clone()),
+            no_room: true,
+        });
+    }
     let account_id = config.id;
+    let left_out = cursor.left_out.clone();
+    let hidden = ctx
+        .db
+        .read(move |conn| HiddenLabels::load(conn, account_id, &left_out))
+        .await?;
+    let query = crate::search::server::gmail(tree) + &hidden.query;
     // Gmail's results a page at a time, until a page of them isn't kept here
     // or they end.
     let mut token = cursor.page_token.clone().filter(|token| !token.is_empty());
     let mut ids = Vec::new();
     let mut missing = Vec::new();
-    for _ in 0..SERVER_SEARCH_PAGES {
-        let mut url = format!("{base}/messages?maxResults={limit}&q={}", urlencode(&query));
-        if let Some(token) = &token {
-            url.push_str("&pageToken=");
-            url.push_str(&urlencode(token));
-        }
-        let response = api.get_json(&url, cost::MESSAGES_LIST).await?;
-        let page = response
-            .get("messages")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|message| message.get("id").and_then(Value::as_str))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        token = gmail_page_token(&response)?;
+    let mut resources = Vec::new();
+    // The mail to leave out that Gmail finds all the same, and the labels it
+    // was asked for by.
+    let mut passed = HashSet::new();
+    let mut asked = HashSet::new();
+    let mut no_room = false;
+    for turn in 1..=SERVER_SEARCH_PAGES {
+        let (mut page, next) = api
+            .search_page(base, &query, limit, None, token.as_deref())
+            .await?;
+        token = next;
+        page.retain(|id| !passed.contains(id));
         let wanted = page.clone();
         missing.extend(
             ctx.db
@@ -6848,13 +6910,44 @@ async fn search_server(
                 .await?,
         );
         ids.extend(page);
-        if token.is_none() || missing.len() >= limit {
+        let ended = token.is_none() || turn == SERVER_SEARCH_PAGES;
+        no_room = !ended && resources.len() + missing.len() < limit && !has_room(missing.len());
+        let last = ended || no_room;
+        if !last && resources.len() + missing.len() < limit {
+            continue;
+        }
+        let mut fetched = Vec::with_capacity(missing.len());
+        for chunk in missing.chunks(BATCH_SIZE) {
+            fetched.extend(api.batch_metadata_at(batch, chunk).await?);
+        }
+        missing.clear();
+        // Labels of mail to leave out that got through.
+        let mut through = HashSet::new();
+        fetched.retain(|resource| {
+            let labels = label_ids(resource).collect();
+            let hide = hidden.hide(&labels);
+            if hide {
+                through.extend(hidden.among(labels));
+            }
+            !hide
+        });
+        resources.extend(fetched);
+        through.retain(|label| asked.insert(label.clone()));
+        if last || through.is_empty() || resources.len() >= limit {
             break;
         }
-    }
-    let mut resources = Vec::with_capacity(missing.len());
-    for chunk in missing.chunks(BATCH_SIZE) {
-        resources.extend(api.batch_metadata_at(batch, chunk).await?);
+        // Mail to leave out must not use up the page. Its labels tell which
+        // it is for much less of the quota than each message's metadata.
+        for label in &through {
+            if !has_room(0) {
+                break;
+            }
+            passed.extend(hidden.passed(api, base, &query, label).await?);
+        }
+        if !has_room(0) {
+            no_room = true;
+            break;
+        }
     }
     if !resources.is_empty() {
         // Found mail notifies of nothing, isn't new mail for rules, and
@@ -6894,6 +6987,7 @@ async fn search_server(
             page_token: Some(token),
             ..ServerSearchCursor::default()
         }),
+        no_room,
     })
 }
 
@@ -7342,8 +7436,13 @@ mod tests {
             std::sync::Arc::new(crate::config::Paths::for_tests(dir.path())),
             credentials,
         );
-        let config = ctx
-            .db
+        let config = add_gmail_account(&ctx).await;
+        (dir, ctx, config)
+    }
+
+    /// Adds the account of [`gmail_account`] to an empty store.
+    pub(super) async fn add_gmail_account(ctx: &SyncCtx) -> AccountConfig {
+        ctx.db
             .write(|conn| {
                 crate::db::testutil::seed_account(conn);
                 conn.execute_batch(
@@ -7361,8 +7460,7 @@ mod tests {
                 Ok(repo::accounts::get_config(conn, 1)?.unwrap())
             })
             .await
-            .unwrap();
-        (dir, ctx, config)
+            .unwrap()
     }
 
     /// The mailing list's address is asked for and kept, for mail already
@@ -8975,7 +9073,8 @@ mod search_tests {
         .await
     }
 
-    /// [`stand_in`] answering with `answer`'s status too.
+    /// [`stand_in`] answering with `answer`'s status too. With status 0 the
+    /// answer never comes.
     pub(in crate::sync::gmail) async fn stand_in_answering(
         answer: impl Fn(&Request) -> (u16, String, String) + Send + Sync + 'static,
     ) -> (String, Arc<Mutex<Vec<Request>>>) {
@@ -9012,6 +9111,9 @@ mod search_tests {
                     let request = (method, target, String::from_utf8(body).unwrap());
                     let (status, content_type, body) = answer(&request);
                     requests.lock().unwrap().push(request);
+                    if status == 0 {
+                        std::future::pending::<()>().await;
+                    }
                     let reason = StatusCode::from_u16(status)
                         .ok()
                         .and_then(|status| status.canonical_reason())
@@ -9137,13 +9239,14 @@ mod search_tests {
             &tree,
             &ServerSearchCursor::default(),
             1,
+            false,
         )
         .await
         .unwrap();
         let next = first.next.clone().expect("Gmail had another page");
         assert_eq!(next.page_token.as_deref(), Some("page-2"));
         // m2 is kept here, so the page goes on to m1.
-        let second = search_server(&ctx, &config, &api, endpoints, &tree, &next, 1)
+        let second = search_server(&ctx, &config, &api, endpoints, &tree, &next, 1, false)
             .await
             .unwrap();
         assert_eq!(second.next, None);
@@ -9181,6 +9284,523 @@ mod search_tests {
         let inbox = |subject: &str| (subject.to_owned(), Some(1));
         assert_eq!(first_found, [inbox("Invoice m3")]);
         assert_eq!(second_found, [inbox("Invoice m2"), inbox("Invoice m1")]);
+    }
+
+    #[tokio::test]
+    async fn a_search_leaves_out_the_labels_of_hidden_folders() {
+        let (_dir, ctx, _config) = gmail_account().await;
+        ctx.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO folders (id, account_id, path) VALUES
+                       (6, 1, 'Health/Ana (old)'), (7, 1, 'To do'), (8, 1, 'To-do');
+                     INSERT INTO gmail_labels (account_id, provider_id, name, folder_id) VALUES
+                       (1, 'Label_1', 'Health/Ana (old)', 6), (1, 'Label_2', 'To do', 7),
+                       (1, 'Label_3', 'To-do', 8);",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let hidden = async |left_out: &'static [i64]| {
+            let hidden = ctx.db.read(|conn| HiddenLabels::load(conn, 1, left_out));
+            hidden.await.unwrap()
+        };
+        let labels = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+
+        // A search of the user leaves out nothing.
+        let none = hidden(&[]).await;
+        assert_eq!(none.query, "");
+        assert!(!none.hide(&labels(&["SPAM", "Label_1"])) && !none.hide(&labels(&[])));
+
+        let some = hidden(&[2, 6]).await;
+        assert_eq!(some.query, " -in:spam -label:health-ana--old-");
+        assert!(some.hide(&labels(&["INBOX", "Label_1"])));
+        assert!(!some.hide(&labels(&["INBOX", "Label_2"])) && !some.hide(&labels(&[])));
+
+        // A search can't tell these two names apart, and agents can read one.
+        let alike = hidden(&[7]).await;
+        assert_eq!(alike.query, "");
+        assert!(alike.hide(&labels(&["Label_2"])) && !alike.hide(&labels(&["Label_3"])));
+
+        // Archive has no label, and every message is in All Mail (4).
+        let archive = hidden(&[3, 4]).await;
+        assert_eq!(
+            archive.query,
+            " (in:inbox OR in:sent OR in:drafts OR in:trash OR in:spam)"
+        );
+        assert!(archive.hide(&labels(&["Label_1"])) && !archive.hide(&labels(&["INBOX"])));
+    }
+
+    /// Gmail can't be asked by name to leave out a label without a letter. Its
+    /// matches use up no page, so an agent can't tell that there are any.
+    #[tokio::test]
+    async fn hidden_mail_that_gmail_finds_uses_up_no_page() {
+        let (_dir, ctx, config) = gmail_account().await;
+        ctx.tokens
+            .store_initial(
+                config.id,
+                "access".into(),
+                Some(3600),
+                Some("refresh".into()),
+                "client".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        ctx.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO folders (id, account_id, path) VALUES (6, 1, '🔒');
+                     INSERT INTO gmail_labels (account_id, provider_id, name, folder_id)
+                       VALUES (1, 'Label_1', '🔒', 6);",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // m30 to m3 have the label. Only "invoice" finds m2 and m1 too.
+        let (origin, requests) = stand_in(|(_, target, body)| {
+            if target.starts_with("/batch/") {
+                let (content_type, mut answer) = batch_answer(body);
+                for day in 3..=30 {
+                    let plain = found(&format!("m{day}"));
+                    let mut labeled = plain.clone();
+                    labeled["labelIds"] = json!(["INBOX", "Label_1"]);
+                    answer = answer.replace(&plain.to_string(), &labeled.to_string());
+                }
+                return (content_type, answer);
+            }
+            let url = url::Url::parse(&format!("http://gmail.example{target}")).unwrap();
+            let asked = |name: &str| {
+                let mut pairs = url.query_pairs();
+                pairs.find_map(|(key, value)| (key == name).then(|| value.into_owned()))
+            };
+            let oldest = match asked("q").unwrap().as_str() {
+                "invoice -in:spam" => 1,
+                "secret -in:spam" => 3,
+                query => panic!("{query}"),
+            };
+            let matches = match asked("labelIds").as_deref() {
+                None => (oldest..=30).rev().collect::<Vec<_>>(),
+                Some("Label_1") => (3..=30).rev().collect(),
+                Some("SPAM") => Vec::new(),
+                Some(label) => panic!("{label}"),
+            };
+            // Gmail can give fewer ids than asked for.
+            let size = asked("maxResults")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+                .min(20);
+            let start = asked("pageToken").map_or(0, |token| token.parse::<usize>().unwrap());
+            let end = matches.len().min(start + size);
+            let ids = matches[start..end]
+                .iter()
+                .map(|day| json!({"id": format!("m{day}")}));
+            let mut page = json!({"messages": ids.collect::<Vec<_>>()});
+            if end < matches.len() {
+                page["nextPageToken"] = json!(end.to_string());
+            }
+            ("application/json".into(), page.to_string())
+        })
+        .await;
+        let api = GmailApi::new(ctx.clone(), config.clone()).unwrap();
+        let (base, batch) = (
+            format!("{origin}/gmail/v1/users/me"),
+            format!("{origin}/batch/gmail/v1"),
+        );
+        let cursor = ServerSearchCursor {
+            left_out: vec![2, 6],
+            ..ServerSearchCursor::default()
+        };
+        let search = async |query: &str| {
+            let tree = crate::search::parse(query).tree.unwrap();
+            let endpoints = (base.as_str(), batch.as_str());
+            search_server(&ctx, &config, &api, endpoints, &tree, &cursor, 2, true)
+                .await
+                .unwrap()
+        };
+
+        // As for words that nothing has.
+        let secret = search("secret").await;
+        assert!(secret.message_ids.is_empty() && secret.next.is_none());
+        let invoices = search("invoice").await;
+        assert_eq!(invoices.message_ids.len(), 2);
+        assert_eq!(invoices.next, None);
+        let stored = ctx.db.read(|conn| {
+            let mut stored = conn.prepare("SELECT gm_msgid FROM messages ORDER BY gm_msgid")?;
+            let stored = stored.query_map([], |row| row.get(0))?;
+            Ok(stored.collect::<rusqlite::Result<Vec<String>>>()?)
+        });
+        assert_eq!(stored.await.unwrap(), ["m1", "m2"]);
+        // The metadata of one page told of the label, once for each search.
+        let requests = requests.lock().unwrap();
+        let fetched = requests
+            .iter()
+            .flat_map(|(_, _, body)| body.lines())
+            .filter(|line| line.starts_with("GET /gmail/v1/users/me/messages/"))
+            .count();
+        assert_eq!(fetched, 2 + 2 + 2);
+        // No mail with the other label got through, so nothing asked for it.
+        let asked_for = |label: &str| {
+            let label = format!("labelIds={label}");
+            requests
+                .iter()
+                .any(|(_, target, _)| target.contains(&label))
+        };
+        assert!(asked_for("Label_1") && !asked_for("SPAM"));
+    }
+
+    /// Account 1, signed in to Gmail.
+    async fn signed_in() -> (tempfile::TempDir, SyncCtx, AccountConfig) {
+        let (dir, ctx, config) = gmail_account().await;
+        ctx.tokens
+            .store_initial(
+                config.id,
+                "access".into(),
+                Some(3600),
+                Some("refresh".into()),
+                "client".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        (dir, ctx, config)
+    }
+
+    /// A search of an agent stops before it takes of the quota that the sync
+    /// leaves for the user too. A search of the user goes on.
+    #[tokio::test]
+    async fn an_agent_s_search_leaves_the_user_room_in_the_quota() {
+        let (origin, requests) = stand_in(|(_, target, body)| {
+            if target.starts_with("/batch/") {
+                return batch_answer(body);
+            }
+            let page = if target.ends_with("&pageToken=page-2") {
+                json!({"messages": [{"id": "m2", "threadId": "thread-m2"}]})
+            } else {
+                json!({"messages": [{"id": "m3", "threadId": "thread-m3"}], "nextPageToken": "page-2"})
+            };
+            ("application/json".into(), page.to_string())
+        })
+        .await;
+        let (base, batch) = (
+            format!("{origin}/gmail/v1/users/me"),
+            format!("{origin}/batch/gmail/v1"),
+        );
+        let search = async |spent: u32, for_agent: bool| {
+            let (_dir, ctx, config) = signed_in().await;
+            ctx.pace.account(config.id).spend(spent);
+            let api = GmailApi::new(ctx.clone(), config.clone()).unwrap();
+            let tree = crate::search::parse("invoice").tree.unwrap();
+            let endpoints = (base.as_str(), batch.as_str());
+            let cursor = ServerSearchCursor::default();
+            requests.lock().unwrap().clear();
+            let found = search_server(&ctx, &config, &api, endpoints, &tree, &cursor, 2, for_agent)
+                .await
+                .unwrap();
+            let next = found.next.and_then(|next| next.page_token);
+            let asked = requests.lock().unwrap().len();
+            (found.message_ids.len(), next, found.no_room, asked)
+        };
+        // A page of two messages and their metadata.
+        let page = cost::MESSAGES_LIST + 2 * cost::MESSAGES_GET;
+
+        let none = search(cost::CHANGES_MINUTE - page + 1, true).await;
+        assert_eq!(none, (0, None, true, 0));
+        // It has what it found before the room ran out, and where to go on.
+        let some = search(cost::CHANGES_MINUTE - page, true).await;
+        assert_eq!(some, (1, Some("page-2".into()), true, 2));
+        let all = search(0, true).await;
+        assert_eq!(all, (2, None, false, 3));
+        let user = search(cost::CHANGES_MINUTE, false).await;
+        assert_eq!(user, (2, None, false, 3));
+    }
+
+    /// What the user opens doesn't wait for a search of an agent.
+    #[tokio::test]
+    async fn a_message_opens_while_an_agent_searches_gmail() {
+        use crate::sync::engine::AccountHandle;
+
+        let (_dir, ctx, config) = signed_in().await;
+        store_resources(
+            &ctx,
+            &config,
+            &[found("m2")],
+            None,
+            Extent::Part,
+            false,
+            None,
+            Arrivals::None,
+        )
+        .await
+        .unwrap();
+        // Gmail never answers the search.
+        let (origin, requests) = stand_in_answering(|(_, target, _)| {
+            if target.starts_with("/gmail/v1/users/me/messages?") {
+                return (0, String::new(), String::new());
+            }
+            assert_eq!(target, "/gmail/v1/users/me/threads/thread-m2?format=full");
+            let mut message = found("m2");
+            message["payload"]["body"] = json!({
+                "size": 14, "data": URL_SAFE_NO_PAD.encode("Pay by Friday."),
+            });
+            let thread = json!({"id": "thread-m2", "messages": [message]});
+            (200, "application/json".into(), thread.to_string())
+        })
+        .await;
+        let (reader_ctx, reader_config) = (ctx.clone(), config.clone());
+        let handle = AccountHandle::for_test_readers(ctx.clone(), config, move |commands| {
+            read_from(
+                origin.clone(),
+                reader_ctx.clone(),
+                reader_config.clone(),
+                commands,
+            )
+        });
+        let body_state = async || {
+            let row = ctx
+                .db
+                .read(|conn| repo::messages::by_gm_msgid(conn, 1, "m2"));
+            let row = row.await.unwrap().unwrap();
+            (row.id, row.body_state)
+        };
+        let (message_id, before) = body_state().await;
+        assert_eq!(before, "none");
+
+        let tree = crate::search::parse("invoice").tree.unwrap();
+        let search = handle.search_server_for_agent(tree, ServerSearchCursor::default(), 5);
+        let open = async {
+            while requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(handle.send(SyncCmd::FetchBody { message_id }));
+            while body_state().await.1 != "cached" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = search => panic!("Gmail never answered the search"),
+            opened = tokio::time::timeout(Duration::from_secs(10), open) => {
+                opened.expect("the message waited for the search");
+            }
+        }
+        handle.abort();
+    }
+
+    /// Does the commands of the account's reader with Gmail at `origin`. The
+    /// reader itself asks only Google's own addresses.
+    async fn read_from(
+        origin: String,
+        ctx: SyncCtx,
+        config: AccountConfig,
+        mut commands: mpsc::Receiver<PriorityFetchCmd>,
+    ) {
+        let api = GmailApi::new(ctx.clone(), config.clone()).unwrap();
+        let base = format!("{origin}/gmail/v1/users/me");
+        let batch = format!("{origin}/batch/gmail/v1");
+        let (ctx, config, api, base) = (&ctx, &config, &api, base.as_str());
+        while let Some(command) = commands.recv().await {
+            match command {
+                PriorityFetchCmd::Search {
+                    tree,
+                    cursor,
+                    limit,
+                    for_agent,
+                    complete,
+                } => {
+                    let endpoints = (base, batch.as_str());
+                    let found = search_server(
+                        ctx, config, api, endpoints, &tree, &cursor, limit, for_agent,
+                    )
+                    .await;
+                    let _ = complete.send(found.map_err(|error| error.to_string()));
+                }
+                PriorityFetchCmd::Body(message_id) => {
+                    read_bodies(ctx, config.id, vec![message_id], |thread_id| async move {
+                        hydrate_thread_at(ctx, config, api, base, &thread_id).await
+                    })
+                    .await;
+                }
+                PriorityFetchCmd::Attachment { .. } => panic!("no file was asked for"),
+            }
+        }
+    }
+
+    /// What an agent does for mail that is only in the Gmail account: it
+    /// searches here, searches Gmail page by page, and reads what that found.
+    /// Mail with a label that the user hides from agents stays out, also when
+    /// the user hides it between two pages.
+    #[tokio::test]
+    async fn an_agent_finds_and_reads_mail_that_is_only_in_the_gmail_account() {
+        use crate::accounts::credentials::DevelopmentFileCredentialStore;
+        use crate::agent_server_search::{AccountProgress, AgentServerPage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = Arc::new(DevelopmentFileCredentialStore::new(
+            dir.path().join("credentials.json"),
+        ));
+        let core = crate::Core::start_mail_ui_with_credentials(
+            crate::config::Paths::for_tests(dir.path()),
+            credentials,
+        )
+        .await
+        .unwrap();
+        let ctx = core.sync_ctx();
+        let config = super::tests::add_gmail_account(&ctx).await;
+        ctx.tokens
+            .store_initial(
+                config.id,
+                "access".into(),
+                Some(3600),
+                Some("refresh".into()),
+                "client".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        ctx.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO folders (id, account_id, path) VALUES (6, 1, 'Private');
+                     INSERT INTO gmail_labels (account_id, provider_id, name, folder_id)
+                       VALUES (1, 'Label_1', 'Private', 6);",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // m2 has the label Private too, and m1 is in the archive.
+        let labeled = |id: &str| {
+            let mut message = found(id);
+            message["labelIds"] = match id {
+                "m1" => json!([]),
+                "m2" => json!(["INBOX", "Label_1"]),
+                _ => json!(["INBOX"]),
+            };
+            message
+        };
+        let (origin, requests) = stand_in(move |(_, target, body)| {
+            if target.starts_with("/batch/") {
+                let (content_type, mut answer) = batch_answer(body);
+                for id in ["m1", "m2", "m3"] {
+                    answer = answer.replace(&found(id).to_string(), &labeled(id).to_string());
+                }
+                return (content_type, answer);
+            }
+            let answer =
+                if let Some(thread) = target.strip_prefix("/gmail/v1/users/me/threads/thread-") {
+                    let id = thread.strip_suffix("?format=full").unwrap();
+                    let mut message = labeled(id);
+                    message["payload"]["body"] = json!({
+                        "size": 14, "data": URL_SAFE_NO_PAD.encode("Pay by Friday."),
+                    });
+                    json!({"id": format!("thread-{id}"), "messages": [message]})
+                } else {
+                    assert!(
+                        target.starts_with("/gmail/v1/users/me/messages?"),
+                        "{target}"
+                    );
+                    let ids = ["m3", "m2", "m1"]
+                        .map(|id| json!({"id": id, "threadId": format!("thread-{id}")}));
+                    json!({ "messages": ids })
+                };
+            ("application/json".into(), answer.to_string())
+        })
+        .await;
+        let (tx, _told) = mpsc::channel(8);
+        let (body_tx, commands) = mpsc::channel(4);
+        let reader = tokio::spawn(read_from(origin, ctx.clone(), config.clone(), commands));
+        core.handles.write().await.insert(
+            config.id,
+            crate::sync::engine::AccountHandle::for_test_workers(config.id, tx, body_tx, reader),
+        );
+
+        // The user hides Spam (2) and Private (6) from agents.
+        let readable = vec![1, 3, 4, 5];
+        let here = async || {
+            let page = core
+                .search_messages_in_folders(
+                    "invoice".into(),
+                    readable.clone(),
+                    readable.clone(),
+                    None,
+                    20,
+                )
+                .await
+                .unwrap();
+            let messages = page.messages.into_iter();
+            messages.map(|message| message.subject).collect::<Vec<_>>()
+        };
+        let search = async |last: Option<AgentServerPage>, readable: &[i64]| {
+            let accounts = match last {
+                Some(page) => page.next.unwrap(),
+                None => vec![(config.id, AccountProgress::default())],
+            };
+            let page = core
+                .agent_search_servers("invoice", accounts, readable.to_vec(), 1)
+                .await
+                .unwrap();
+            assert!(page.problems.is_empty(), "{:?}", page.problems);
+            page
+        };
+        let subjects = |page: &AgentServerPage| {
+            let messages = page.messages.iter();
+            messages
+                .map(|message| message.subject.clone())
+                .collect::<Vec<_>>()
+        };
+
+        assert!(here().await.is_empty());
+        let first = search(None, &readable).await;
+        assert_eq!(subjects(&first), ["Invoice m3"]);
+        let message_id = first.messages[0].id;
+        let second = search(Some(first), &readable).await;
+        assert_eq!(subjects(&second), ["Invoice m1"]);
+        assert!(second.next.is_none());
+        assert_eq!(here().await, ["Invoice m3", "Invoice m1"]);
+        let asked = requests.lock().unwrap()[0].1.clone();
+        // One more than the agent asked for tells if there are more.
+        assert!(asked.contains("?maxResults=2&"), "{asked}");
+        assert!(
+            asked.ends_with("&q=in%3Aanywhere+invoice+-in%3Aspam+-label%3Aprivate"),
+            "{asked}"
+        );
+        // This Gmail gave m2 for all that. It isn't kept here either.
+        let kept = async |id: &'static str| {
+            let row = ctx.db.read(|conn| repo::messages::by_gm_msgid(conn, 1, id));
+            row.await.unwrap().is_some()
+        };
+        assert!(kept("m1").await && kept("m3").await);
+        assert!(!kept("m2").await);
+
+        // The first read starts the download of the text, and a later one has
+        // it.
+        let opened = core.stored_message(message_id).await.unwrap();
+        assert!(opened.text_body.is_none());
+        let text = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let read = core.stored_message(message_id).await.unwrap();
+                assert!(read.body_failure.is_none(), "{:?}", read.body_failure);
+                if read.body_state == "cached" {
+                    break read.text_body.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the text never came");
+        assert_eq!(text.trim(), "Pay by Friday.");
+
+        // Agents can read Private until the user hides it after a page.
+        let first = search(None, &[1, 3, 4, 5, 6]).await;
+        assert_eq!(subjects(&first), ["Invoice m3"]);
+        assert!(first.next.is_some());
+        assert!(kept("m2").await);
+        let second = search(Some(first), &readable).await;
+        assert_eq!(subjects(&second), ["Invoice m1"]);
+        assert!(second.next.is_none());
     }
 }
 
@@ -11228,8 +11848,9 @@ mod body_retry_tests {
             &api,
             PriorityFetchCmd::Search {
                 tree,
-                cursor: ServerSearchCursor::default(),
+                cursor: Box::default(),
                 limit: 10,
+                for_agent: false,
                 complete: search_tx,
             },
         )

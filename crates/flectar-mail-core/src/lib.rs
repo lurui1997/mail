@@ -3,6 +3,7 @@
 //! [`CoreEvent`]s to the Slint UI.
 
 pub mod accounts;
+pub mod agent_server_search;
 pub mod agents;
 pub mod ai;
 mod answered_archive;
@@ -16780,10 +16781,33 @@ impl Core {
         limit: usize,
     ) -> Result<models::ServerSearchPage> {
         self.credentials.ask_again();
-        let mut page = models::ServerSearchPage::default();
         let Some(tree) = search::parse(&query).tree else {
-            return Ok(page);
+            return Ok(models::ServerSearchPage::default());
         };
+        let page = self
+            .search_server_for(tree, account_ids, cursors, limit, false)
+            .await?;
+        let message_ids = page
+            .messages
+            .iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>();
+        self.remember_found(&query, &message_ids);
+        Ok(page)
+    }
+
+    /// [`Self::search_server`] for a query as `tree`, which isn't remembered
+    /// for the mail list, and doesn't make a keyring that the user closed ask
+    /// again. One `for_agent` lets what the user does go first.
+    pub(crate) async fn search_server_for(
+        &self,
+        tree: search::Expr,
+        account_ids: Vec<i64>,
+        cursors: Vec<(i64, models::ServerSearchCursor)>,
+        limit: usize,
+        for_agent: bool,
+    ) -> Result<models::ServerSearchPage> {
+        let mut page = models::ServerSearchPage::default();
         let limit = limit.clamp(1, 100);
         let accounts = self.db.read(|conn| repo::accounts::list(conn)).await?;
         let mut searches = Vec::new();
@@ -16813,7 +16837,12 @@ impl Core {
                     .unwrap_or_default();
                 let tree = tree.clone();
                 searches.push(async move {
-                    (account_id, handle.search_server(tree, cursor, limit).await)
+                    let found = if for_agent {
+                        handle.search_server_for_agent(tree, cursor, limit).await
+                    } else {
+                        handle.search_server(tree, cursor, limit).await
+                    };
+                    (account_id, found)
                 });
             }
         }
@@ -16822,6 +16851,9 @@ impl Core {
             match result {
                 Ok(hits) => {
                     message_ids.extend(hits.message_ids);
+                    if hits.no_room {
+                        page.no_room.push(account_id);
+                    }
                     if let Some(next) = hits.next {
                         page.cursors.push((account_id, next));
                     }
@@ -16829,7 +16861,6 @@ impl Core {
                 Err(error) => page.failed.push((account_id, error.to_string())),
             }
         }
-        self.remember_found(&query, &message_ids);
         (page.threads, page.messages) = self
             .db
             .read(move |conn| {

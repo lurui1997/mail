@@ -5484,6 +5484,79 @@ async fn issue_1701_a_slow_file_ahead_of_time_makes_way() {
     mock.task.abort();
 }
 
+/// The server takes its time for a search.
+fn slow_searches(method: &str, _: &Value) -> Option<Duration> {
+    (method == "Email/query").then_some(Duration::from_secs(60))
+}
+
+/// What the user opens doesn't wait for a search of an agent.
+#[tokio::test]
+async fn a_message_opens_while_an_agent_searches_a_jmap_server() {
+    let (_dir, ctx, config) = fixture().await;
+    let mock = MockJmap {
+        delay: Some(slow_searches),
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    persist_session(&ctx, config.id, &mock.connected)
+        .await
+        .unwrap();
+    credentials::store_async(
+        ctx.credentials.clone(),
+        config.id,
+        Slot::Password,
+        "example-password".into(),
+    )
+    .await
+    .unwrap();
+    let message_id = ctx
+        .db
+        .write(|conn| {
+            let (_, message) =
+                crate::db::testutil::seed_message(conn, "sender@mail.example", "Plans", false);
+            repo::messages::set_jmap_remote(conn, message, "E1", Some("blob-E1"))?;
+            conn.execute(
+                "UPDATE messages SET body_state = 'none' WHERE id = ?1",
+                [message],
+            )?;
+            Ok(message)
+        })
+        .await
+        .unwrap();
+    // With the address of the server.
+    let config = ctx
+        .db
+        .read(|conn| Ok(repo::accounts::get_config(conn, 1)?.unwrap()))
+        .await
+        .unwrap();
+    let (reader_ctx, reader_config) = (ctx.clone(), config.clone());
+    let handle =
+        crate::sync::engine::AccountHandle::for_test_readers(ctx.clone(), config, move |rx| {
+            body_actor(reader_ctx.clone(), reader_config.clone(), rx)
+        });
+
+    let tree = crate::search::parse("plans").tree.unwrap();
+    let search = handle.search_server_for_agent(tree, ServerSearchCursor::default(), 5);
+    let open = async {
+        while mock.calls("Email/query").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(handle.send(SyncCmd::FetchBody { message_id }));
+        while message_with(&ctx, "E1").await.body_state != "cached" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        found = search => panic!("the search came first: {found:?}"),
+        opened = tokio::time::timeout(Duration::from_secs(10), open) => {
+            opened.expect("the message waited for the search");
+        }
+    }
+    handle.abort();
+    mock.task.abort();
+}
+
 /// A message sent leaves Drafts for Sent and is no longer a draft, on the
 /// server and here after the next sync, where the server takes a keyword
 /// off only with null (RFC 8620 section 5.3), as Cyrus does (#876).
@@ -6246,6 +6319,81 @@ async fn a_server_search_keeps_what_it_finds_and_goes_on_where_it_stopped() {
         .map(|(_, query)| query["position"].clone())
         .collect::<Vec<_>>();
     assert_eq!(positions, [json!(0), json!(2), json!(0), json!(2)]);
+}
+
+/// The server leaves out the folders that a search leaves out, so none of
+/// their mail is kept here, and a page of only such mail doesn't show.
+#[tokio::test]
+async fn a_server_search_keeps_no_mail_of_a_folder_it_leaves_out() {
+    let (_dir, ctx, config) = fixture().await;
+    ctx.db
+        .write(|conn| {
+            conn.execute_batch(
+                "INSERT INTO folders (id, account_id, path, jmap_id) VALUES
+                   (7, 1, 'Private', 'private-remote');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let filed = |id: &str, mailboxes: Value| {
+        let mut email = email(id, id);
+        email["mailboxIds"] = mailboxes;
+        email
+    };
+    let mock = MockJmap {
+        emails: vec![
+            filed("p1", json!({"private-remote": true})),
+            filed("p2", json!({"private-remote": true, "inbox-remote": true})),
+            filed("e1", json!({"inbox-remote": true})),
+        ],
+        max_objects_in_get: 10,
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    let mut session = Some(mock.connected);
+    let asked = || {
+        let calls = mock.calls.lock().unwrap();
+        let mut queries = calls.iter().rev();
+        let query = queries.find(|(method, _)| method == "Email/query");
+        query.unwrap().1["filter"].clone()
+    };
+    let kept = async || {
+        let kept = ctx.db.read(|conn| {
+            let mut stmt = conn.prepare("SELECT jmap_id FROM messages ORDER BY jmap_id")?;
+            let kept = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(kept.collect::<rusqlite::Result<Vec<_>>>()?)
+        });
+        kept.await.unwrap()
+    };
+    let cursor = ServerSearchCursor {
+        left_out: vec![7],
+        ..ServerSearchCursor::default()
+    };
+    let away = json!({"operator": "NOT", "conditions": [{"inMailbox": "private-remote"}]});
+
+    // One page has room for the two emails that are left out, and no more.
+    let tree = crate::search::parse("in:anywhere invoice").tree.unwrap();
+    let found = search_server(&ctx, &config, &mut session, &tree, &cursor, 2)
+        .await
+        .unwrap();
+    assert_eq!(found.message_ids.len(), 1);
+    assert!(found.next.is_none());
+    assert_eq!(kept().await, ["e1"]);
+    assert_eq!(
+        asked(),
+        json!({"operator": "AND", "conditions": [{"text": "invoice"}, away]})
+    );
+
+    // A search of the user leaves out nothing.
+    let user = ServerSearchCursor::default();
+    search_server(&ctx, &config, &mut session, &tree, &user, 5)
+        .await
+        .unwrap();
+    assert_eq!(kept().await, ["e1", "p1", "p2"]);
+    assert_eq!(asked(), json!({"text": "invoice"}));
+    mock.task.abort();
 }
 
 /// `email` with a plain body, and an HTML one when given, as a body download

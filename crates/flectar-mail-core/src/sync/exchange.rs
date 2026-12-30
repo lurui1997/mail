@@ -3194,12 +3194,14 @@ async fn open_mail(
                 tree,
                 cursor,
                 limit,
+                for_agent,
                 complete,
             } => {
                 let request = search::Request {
                     tree,
                     cursor,
                     limit,
+                    for_agent,
                     until: tokio::time::Instant::now() + search::SEARCH_TIME,
                     complete,
                 };

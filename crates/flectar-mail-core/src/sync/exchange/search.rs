@@ -50,8 +50,11 @@ impl Found {
 /// A search somebody asked for.
 pub(super) struct Request {
     pub(super) tree: Expr,
-    pub(super) cursor: ServerSearchCursor,
+    pub(super) cursor: Box<ServerSearchCursor>,
     pub(super) limit: usize,
+    /// An agent asked for it, so a search that waits goes before its further
+    /// pages.
+    pub(super) for_agent: bool,
     /// When it stops going on to further pages.
     pub(super) until: Instant,
     pub(super) complete: oneshot::Sender<std::result::Result<ServerHits, String>>,
@@ -66,10 +69,14 @@ pub(super) async fn run(ctx: SyncCtx, config: AccountConfig, mut asked: mpsc::Re
             tree,
             cursor,
             limit,
+            for_agent,
             until,
             complete,
         } = request;
         let goes_on = || !complete.is_closed();
+        // Agents ask for one search at a time (see `AccountHandle::agent_turn`),
+        // so one that waits meanwhile is the user's.
+        let stops = || Instant::now() >= until || for_agent && !asked.is_empty();
         if !goes_on() {
             continue;
         }
@@ -79,7 +86,7 @@ pub(super) async fn run(ctx: SyncCtx, config: AccountConfig, mut asked: mpsc::Re
             None => large_step(async {
                 let client = body_client(&ctx, &config, &mut client).await?;
                 search_server(
-                    &ctx, &config, client, &tree, &cursor, limit, until, &mut found, &goes_on,
+                    &ctx, &config, client, &tree, &cursor, limit, &stops, &mut found, &goes_on,
                 )
                 .await
             })
@@ -94,8 +101,14 @@ pub(super) async fn run(ctx: SyncCtx, config: AccountConfig, mut asked: mpsc::Re
     }
 }
 
-/// The purposes of the account's folders by the server's ids of them.
-type Places = HashMap<String, Option<String>>;
+/// A folder of the account.
+struct Known {
+    id: i64,
+    role: Option<String>,
+}
+
+/// The account's folders by the server's ids of them.
+type Places = HashMap<String, Known>;
 
 async fn places(ctx: &SyncCtx, account_id: i64) -> Result<Places> {
     let folders = ctx
@@ -104,7 +117,13 @@ async fn places(ctx: &SyncCtx, account_id: i64) -> Result<Places> {
         .await?;
     Ok(folders
         .into_iter()
-        .map(|folder| (folder.ews_id, folder.role))
+        .map(|folder| {
+            let known = Known {
+                id: folder.id,
+                role: folder.role,
+            };
+            (folder.ews_id, known)
+        })
         .collect())
 }
 
@@ -132,8 +151,9 @@ pub(super) fn wanted(tree: &Expr, item: &Item, role: Option<&str>) -> bool {
 /// Searches the account's mail in Microsoft Graph for `tree` from `cursor`:
 /// the newest `limit` messages it finds that aren't kept here, which are kept
 /// as their headers, and the ones kept here already that it passes. Bodies
-/// come when opened. It ends before its next page, with nothing, once nobody
-/// waits for it, which `goes_on` tells, and with what it has at `until`, or when
+/// come when opened. It passes over what is in the folders that `cursor` leaves
+/// out. It ends before its next page, with nothing, once nobody waits for it,
+/// which `goes_on` tells, and with what it has once `stops` says so, or when
 /// the server asks the account to wait.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn search_server(
@@ -143,7 +163,7 @@ pub(super) async fn search_server(
     tree: &Expr,
     cursor: &ServerSearchCursor,
     limit: usize,
-    until: Instant,
+    stops: &(dyn Fn() -> bool + Sync),
     found: &mut Found,
     goes_on: &(dyn Fn() -> bool + Sync),
 ) -> Result<ServerHits> {
@@ -162,6 +182,7 @@ pub(super) async fn search_server(
     let nothing = ServerHits {
         message_ids: Vec::new(),
         next: None,
+        no_room: false,
     };
     let request = server::graph(tree);
     if request == GraphSearch::Nothing {
@@ -173,13 +194,14 @@ pub(super) async fn search_server(
     if refreshed {
         places = read_folders(ctx, account_id, graph).await?;
     }
+    let left_out = |known: &Known| cursor.left_out.contains(&known.id);
     let folder = match server::search_folders(tree) {
         Folders::Roles(named) => {
             // A message is in one folder.
             let role = named[0];
             let placed = places
                 .iter()
-                .find(|(_, place)| place.as_deref() == Some(role));
+                .find(|(_, known)| known.role.as_deref() == Some(role) && !left_out(known));
             match placed {
                 Some((id, _)) if named.iter().all(|other| *other == role) => Some(id.clone()),
                 _ => return Ok(nothing),
@@ -206,7 +228,7 @@ pub(super) async fn search_server(
             break;
         }
         // Each search gets a page further, however slow the server is.
-        if turn > 0 && Instant::now() >= until {
+        if turn > 0 && stops() {
             break;
         }
         let link = at.page_token.as_deref().filter(|link| !link.is_empty());
@@ -255,7 +277,9 @@ pub(super) async fn search_server(
                 item.folder_id
                     .as_ref()
                     .and_then(|id| places.get(id))
-                    .is_some_and(|role| wanted(tree, item, role.as_deref()))
+                    .is_some_and(|known| {
+                        !left_out(known) && wanted(tree, item, known.role.as_deref())
+                    })
             })
             .collect::<Vec<_>>();
         let matching_ids = matching
@@ -360,6 +384,7 @@ pub(super) async fn search_server(
     Ok(ServerHits {
         message_ids,
         next: more.then_some(at),
+        no_room: false,
     })
 }
 
