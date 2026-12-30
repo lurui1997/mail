@@ -1,0 +1,2176 @@
+diff --git a/crates/blitz-dom/src/layout/table.rs b/crates/blitz-dom/src/layout/table.rs
+index 0cc8a6fe27..c4d79f10c5 100644
+--- a/crates/blitz-dom/src/layout/table.rs
++++ b/crates/blitz-dom/src/layout/table.rs
+@@ -27,7 +27,6 @@ use taffy::{
+ };
+ 
+ use crate::BaseDocument;
+-use crate::node::SpecialElementData;
+ 
+ use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
+ use super::resolve_calc_value;
+@@ -294,8 +293,8 @@ pub struct TableRow {
+     pub height: Option<f32>,
+     pub group: Option<NodeId>,
+     pub is_constrained: bool,
+-    /// Zero-based grid row. The anonymous rows of children outside any row have
+-    /// no entry here.
++    /// Zero-based grid row. A table may also have an anonymous first row for
++    /// cells outside any `<tr>`, which has no entry here.
+     pub index: u16,
+ }
+ 
+@@ -625,23 +624,30 @@ pub(crate) fn build_table_context(
+         columns: 0,
+         anonymous_cells: Vec::new(),
+     };
+-    let parts = table_parts(doc, &children, false);
+     // Only the first header group renders before the other rows and only the
+     // first footer group after them; later ones are ordinary row groups in
+     // document order (CSS 2.1 §17.2).
+-    let first_group = |inside: DisplayInside| {
+-        parts.iter().position(|part| {
+-            matches!(part, TablePart::Child(_, ChildBox::RowGroup(group)) if *group == inside)
+-        })
++    let first_group = |doc: &BaseDocument, inside: DisplayInside| {
++        children
++            .iter()
++            .copied()
++            .find(|&id| doc.nodes[id].display_style().map(|d| d.inside()) == Some(inside))
+     };
+-    let header = first_group(DisplayInside::TableHeaderGroup);
+-    let footer = first_group(DisplayInside::TableFooterGroup);
+-    let order = header
+-        .into_iter()
+-        .chain((0..parts.len()).filter(|&part| Some(part) != header && Some(part) != footer))
+-        .chain(footer);
+-    for part in order {
+-        collector.collect(doc, table_root_node_id, &parts[part]);
++    let header = first_group(doc, DisplayInside::TableHeaderGroup);
++    let footer = first_group(doc, DisplayInside::TableFooterGroup);
++    for order in 0..3 {
++        for child_id in children.iter().copied() {
++            let child_order = if Some(child_id) == header {
++                0
++            } else if Some(child_id) == footer {
++                2
++            } else {
++                1
++            };
++            if child_order == order {
++                collector.collect(doc, child_id);
++            }
++        }
+     }
+     let TableCollector {
+         row: row_count,
+@@ -1006,148 +1012,27 @@ pub(crate) fn build_table_context(
+     )
+ }
+ 
+-/// What a child of a table, a row group or a row is to the table model.
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-enum ChildBox {
+-    /// No box: `display: none`, a comment.
+-    Nothing,
+-    /// White space, which counts only between other content.
+-    Space,
+-    OutOfFlow,
+-    Caption,
+-    Column,
+-    RowGroup(DisplayInside),
+-    Row,
+-    Cell,
+-    /// Any other content: text, blocks, whole tables.
+-    Content,
+-}
+-
+-fn child_box(doc: &BaseDocument, node_id: NodeId) -> ChildBox {
++/// Whether a row's child is in-flow content that isn't a cell, which the
++/// table wraps in an anonymous cell.
++fn is_stray_row_content(doc: &BaseDocument, node_id: NodeId) -> bool {
+     let node = &doc.nodes[node_id];
+-    if node.is_text_node() {
+-        return if node.is_whitespace_node() {
+-            ChildBox::Space
+-        } else {
+-            ChildBox::Content
+-        };
+-    }
+     if !node.is_element() {
+-        return ChildBox::Nothing;
++        return false;
+     }
+     let Some(style) = node.primary_styles() else {
+-        return ChildBox::Nothing;
++        return false;
+     };
+     let display = style.clone_display();
+-    if display.inside() == DisplayInside::None {
+-        return ChildBox::Nothing;
+-    }
+-    if style.clone_position().is_absolutely_positioned() {
+-        return ChildBox::OutOfFlow;
+-    }
+-    if display.outside() == DisplayOutside::TableCaption {
+-        return ChildBox::Caption;
+-    }
+-    match display.inside() {
+-        DisplayInside::TableRowGroup
+-        | DisplayInside::TableHeaderGroup
+-        | DisplayInside::TableFooterGroup => ChildBox::RowGroup(display.inside()),
+-        DisplayInside::TableRow => ChildBox::Row,
+-        DisplayInside::TableCell => ChildBox::Cell,
+-        DisplayInside::TableColumn | DisplayInside::TableColumnGroup => ChildBox::Column,
+-        _ => ChildBox::Content,
+-    }
+-}
+-
+-/// Rows, row groups and `display: contents` have no box that is laid out: the
+-/// table lays out their cells itself. One that had a box before, as a table or
+-/// a block, lets go of what was made for it.
+-fn release_box(doc: &mut BaseDocument, node_id: NodeId) {
+-    let node = &mut doc.nodes[node_id];
+-    node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+-    if node.layout_children.borrow_mut().take().is_none() {
+-        return;
+-    }
+-    node.flags.reset_construction_flags();
+-    let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
+-    if let Some(element) = node.element_data_mut() {
+-        element.take_inline_layout();
+-        if matches!(element.special_data, SpecialElementData::TableRoot(_)) {
+-            element.special_data = SpecialElementData::None;
+-        }
+-    }
+-    for anonymous_id in anonymous_blocks {
+-        doc.deallocate_anonymous_block(anonymous_id);
+-    }
+-}
+-
+-/// The children that `node_ids` stand for: a `display: contents` element has
+-/// no box, and its children take its place.
+-fn boxes_of(doc: &mut BaseDocument, node_ids: &[NodeId], boxes: &mut Vec<(NodeId, ChildBox)>) {
+-    for &node_id in node_ids {
+-        let is_contents = doc.nodes[node_id].is_element()
+-            && doc.nodes[node_id]
+-                .display_style()
+-                .is_some_and(|display| display.inside() == DisplayInside::Contents);
+-        if is_contents {
+-            release_box(doc, node_id);
+-            let children = std::mem::take(&mut doc.nodes[node_id].children);
+-            boxes_of(doc, &children, boxes);
+-            doc.nodes[node_id].children = children;
+-            continue;
+-        }
+-        let child = child_box(doc, node_id);
+-        if child == ChildBox::Nothing {
+-            doc.nodes[node_id].remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+-        } else {
+-            boxes.push((node_id, child));
+-        }
+-    }
+-}
+-
+-/// A part of a table or of a row group.
+-enum TablePart {
+-    Child(NodeId, ChildBox),
+-    /// Consecutive children that don't belong there, which share one
+-    /// anonymous row.
+-    AnonymousRow(Vec<(NodeId, ChildBox)>),
+-}
+-
+-/// The parts a table, or one of its row groups, has once its missing rows are
+-/// generated (CSS 2.2 §17.2.1, CSS Tables 3 §2.2.1).
+-fn table_parts(doc: &mut BaseDocument, children: &[NodeId], is_group: bool) -> Vec<TablePart> {
+-    let mut boxes = Vec::with_capacity(children.len());
+-    boxes_of(doc, children, &mut boxes);
+-    let mut parts = Vec::with_capacity(boxes.len());
+-    let mut run = Vec::new();
+-    let end_run = |run: &mut Vec<_>, parts: &mut Vec<_>| {
+-        if !run.is_empty() {
+-            parts.push(TablePart::AnonymousRow(std::mem::take(run)));
+-        }
+-    };
+-    for (node_id, child) in boxes {
+-        let belongs = match child {
+-            ChildBox::Row => true,
+-            // Only a table has columns. Elsewhere one stands for nothing.
+-            ChildBox::Column if is_group => continue,
+-            // It takes no room, so it neither starts a run nor ends one.
+-            ChildBox::OutOfFlow => {
+-                parts.push(TablePart::Child(node_id, child));
+-                continue;
+-            }
+-            ChildBox::Space if run.is_empty() => continue,
+-            ChildBox::RowGroup(_) | ChildBox::Caption | ChildBox::Column => !is_group,
+-            _ => false,
+-        };
+-        if belongs {
+-            end_run(&mut run, &mut parts);
+-            parts.push(TablePart::Child(node_id, child));
+-        } else {
+-            run.push((node_id, child));
+-        }
+-    }
+-    end_run(&mut run, &mut parts);
+-    parts
++    display.outside() != DisplayOutside::None
++        && display.outside() != DisplayOutside::TableCaption
++        && !style.clone_position().is_absolutely_positioned()
++        && matches!(
++            display.inside(),
++            DisplayInside::Flow
++                | DisplayInside::FlowRoot
++                | DisplayInside::Flex
++                | DisplayInside::Grid
++        )
+ }
+ 
+ /// Collect `<col>` elements (and `display: table-column` elements) along with their
+@@ -1472,147 +1357,167 @@ impl TableCollector {
+         }
+     }
+ 
+-    /// Take in a part of `parent_id`, the table or one of its row groups.
+-    fn collect(&mut self, doc: &mut BaseDocument, parent_id: NodeId, part: &TablePart) {
+-        match part {
+-            TablePart::AnonymousRow(boxes) => {
+-                self.start_row();
+-                self.fill_row(doc, parent_id, boxes);
+-            }
+-            &TablePart::Child(node_id, child) => match child {
+-                ChildBox::RowGroup(_) => self.collect_group(doc, node_id),
+-                ChildBox::Row => self.collect_row(doc, node_id),
+-                ChildBox::Caption => self.captions.push(node_id),
+-                ChildBox::OutOfFlow => self.push_out_of_flow(doc, node_id),
+-                // Columns, which `collect_columns` has taken in.
+-                _ => doc.nodes[node_id]
+-                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX),
+-            },
+-        }
+-    }
++    fn collect(&mut self, doc: &mut BaseDocument, node_id: NodeId) {
++        let node = &mut doc.nodes[node_id];
+ 
+-    fn collect_group(&mut self, doc: &mut BaseDocument, node_id: NodeId) {
+-        let group_borders = self
+-            .collapse
+-            .then(|| {
+-                doc.nodes[node_id]
+-                    .primary_styles()
+-                    .map(|s| border_candidates(&s, 4, node_id))
+-            })
+-            .flatten();
+-        release_box(doc, node_id);
+-        let first_row = self.row;
+-        let first_row_index = self.rows.len();
+-        let first_cell = self.cells.len();
+-        let children = std::mem::take(&mut doc.nodes[node_id].children);
+-        for part in table_parts(doc, &children, true) {
+-            self.collect(doc, node_id, &part);
+-        }
+-        doc.nodes[node_id].children = children;
+-        for row in &mut self.rows[first_row_index..] {
+-            row.group.get_or_insert(node_id);
+-        }
+-        // HTML's "ending a row group": rowspans stop at the group's last
+-        // row, so the next group starts with no occupied slots.
+-        for cell in &mut self.cells[first_cell..] {
+-            cell.rowspan = cell.rowspan.min(self.row.saturating_sub(cell.row).max(1));
+-        }
+-        self.occupied.fill(0);
+-        if let Some(borders) = group_borders {
+-            if self.row > first_row {
+-                self.groups.push((first_row, self.row - 1, borders));
+-            }
++        if !node.is_element() {
++            return;
+         }
+-    }
+ 
+-    fn collect_row(&mut self, doc: &mut BaseDocument, node_id: NodeId) {
+-        release_box(doc, node_id);
+-        let node = &doc.nodes[node_id];
+-        let row_borders = self
+-            .collapse
+-            .then(|| {
+-                node.primary_styles()
+-                    .map(|s| border_candidates(&s, 5, node_id))
+-            })
+-            .flatten();
+-        let height = node.primary_styles().and_then(|s| {
+-            let h = table_taffy_style(&s, self.wm).size.height;
+-            (h.tag() == taffy::CompactLength::LENGTH_TAG).then(|| h.value())
+-        });
+-        self.start_row();
+-        let index = self.row - 1;
+-        self.rows.push(TableRow {
+-            node_id,
+-            height,
+-            is_constrained: height.is_some(),
+-            group: None,
+-            index,
+-        });
+-        if let Some(borders) = row_borders {
+-            self.row_borders.push((index, borders));
++        let Some(display) = node.primary_styles().map(|s| s.clone_display()) else {
++            #[cfg(feature = "tracing")]
++            tracing::info!("Ignoring table descendent because it has no styles");
++            return;
++        };
++
++        if display.outside() == DisplayOutside::None {
++            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
++            return;
+         }
+ 
+-        let children = std::mem::take(&mut doc.nodes[node_id].children);
+-        let mut boxes = Vec::with_capacity(children.len());
+-        boxes_of(doc, &children, &mut boxes);
+-        self.fill_row(doc, node_id, &boxes);
+-        doc.nodes[node_id].children = children;
+-    }
++        let position = node.primary_styles().unwrap().clone_position();
++        if position.is_absolutely_positioned() {
++            self.oof_children
++                .push((node_id, stylo_taffy::convert::position(position)));
++            return;
++        }
++        match display.inside() {
++            DisplayInside::TableRowGroup
++            | DisplayInside::TableHeaderGroup
++            | DisplayInside::TableFooterGroup
++            | DisplayInside::Contents => {
++                let group_borders = (self.collapse && display.inside() != DisplayInside::Contents)
++                    .then(|| {
++                        node.primary_styles()
++                            .map(|s| border_candidates(&s, 4, node_id))
++                    })
++                    .flatten();
++                let first_row = self.row;
++                let first_row_index = self.rows.len();
++                let first_cell = self.cells.len();
++                let children = std::mem::take(&mut doc.nodes[node_id].children);
++                for child_id in children.iter().copied() {
++                    doc.nodes[child_id]
++                        .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
++                    self.collect(doc, child_id);
++                }
++                doc.nodes[node_id].children = children;
++                if display.inside() != DisplayInside::Contents {
++                    for row in &mut self.rows[first_row_index..] {
++                        row.group.get_or_insert(node_id);
++                    }
++                    // HTML's "ending a row group": rowspans stop at the group's last
++                    // row, so the next group starts with no occupied slots.
++                    for cell in &mut self.cells[first_cell..] {
++                        cell.rowspan = cell.rowspan.min(self.row.saturating_sub(cell.row).max(1));
++                    }
++                    self.occupied.fill(0);
++                }
++                if let Some(borders) = group_borders {
++                    if self.row > first_row {
++                        self.groups.push((first_row, self.row - 1, borders));
++                    }
++                }
++            }
++            DisplayInside::TableRow => {
++                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
++                let row_borders = self
++                    .collapse
++                    .then(|| {
++                        node.primary_styles()
++                            .map(|s| border_candidates(&s, 5, node_id))
++                    })
++                    .flatten();
++                let height = node.primary_styles().and_then(|s| {
++                    let h = table_taffy_style(&s, self.wm).size.height;
++                    (h.tag() == taffy::CompactLength::LENGTH_TAG).then(|| h.value())
++                });
++                self.start_row();
++                let index = self.row - 1;
++                self.rows.push(TableRow {
++                    node_id,
++                    height,
++                    is_constrained: height.is_some(),
++                    group: None,
++                    index,
++                });
++                if let Some(borders) = row_borders {
++                    self.row_borders.push((index, borders));
++                }
+ 
+-    /// Fill the current row with the cells among `boxes`. Consecutive ones
+-    /// that aren't cells share an anonymous cell, in which they lay out as
+-    /// they would in any block: a responsive email's `display: block` cells
+-    /// stack, and rows or cells there get the table they miss.
+-    fn fill_row(
+-        &mut self,
+-        doc: &mut BaseDocument,
+-        parent_id: NodeId,
+-        boxes: &[(NodeId, ChildBox)],
+-    ) {
+-        let mut stray = Vec::new();
+-        for &(node_id, child) in boxes {
+-            match child {
+-                ChildBox::Cell => {
+-                    self.push_stray_content(doc, parent_id, &mut stray);
+-                    self.push_cell(doc, node_id, true);
++                let children = std::mem::take(&mut doc.nodes[node_id].children);
++                // Consecutive children that aren't cells share one anonymous
++                // cell (CSS 2.1 §17.2.1), in which they lay out as blocks: a
++                // responsive email's `display: block` cells stack.
++                let mut stray = Vec::new();
++                for child_id in children.iter().copied() {
++                    let child = &doc.nodes[child_id];
++                    if is_stray_row_content(doc, child_id) {
++                        stray.push(child_id);
++                    } else if child.is_element()
++                        || child.is_text_node() && !child.is_collapsible_whitespace_node()
++                    {
++                        self.push_stray_content(doc, node_id, &mut stray);
++                        self.collect(doc, child_id);
++                    }
+                 }
+-                ChildBox::OutOfFlow => self.push_out_of_flow(doc, node_id),
+-                ChildBox::Column => {}
+-                ChildBox::Space if stray.is_empty() => {}
+-                _ => stray.push((node_id, child)),
++                self.push_stray_content(doc, node_id, &mut stray);
++                doc.nodes[node_id].children = children;
++            }
++            DisplayInside::TableCell => self.push_cell(doc, node_id, true),
++            DisplayInside::Flow
++            | DisplayInside::FlowRoot
++            | DisplayInside::Flex
++            | DisplayInside::Grid => {
++                if display.outside() == DisplayOutside::TableCaption {
++                    self.captions.push(node_id);
++                } else {
++                    // CSS table fixup wraps an otherwise invalid child in
++                    // anonymous row/cell boxes. Floats blockify `display:
++                    // table-cell` elements into flow boxes, which is common in
++                    // responsive email layouts. Treat the existing node as the
++                    // anonymous grid cell so its complete subtree still lays out.
++                    self.push_cell(doc, node_id, false);
++                }
++            }
++            DisplayInside::TableColumnGroup | DisplayInside::TableColumn | DisplayInside::Table => {
++                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
++                //Ignore
++            }
++            DisplayInside::None => {
++                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
++                // Ignore
+             }
+         }
+-        self.push_stray_content(doc, parent_id, &mut stray);
+     }
+ 
+-    /// Put a run of `stray` content into an anonymous cell.
++    /// Lay out a row's run of `stray` children that aren't cells as one cell:
++    /// the child itself when it is alone, else an anonymous block around them.
+     fn push_stray_content(
+         &mut self,
+         doc: &mut BaseDocument,
+-        parent_id: NodeId,
+-        stray: &mut Vec<(NodeId, ChildBox)>,
++        row_id: NodeId,
++        stray: &mut Vec<NodeId>,
+     ) {
+-        while stray
+-            .pop_if(|(_, child)| *child == ChildBox::Space)
+-            .is_some()
+-        {}
+-        if stray.is_empty() {
+-            return;
++        match stray.len() {
++            0 => {}
++            1 => self.collect(doc, stray[0]),
++            _ => {
++                let cell_id = super::construct::create_anonymous_box(doc, row_id);
++                doc.nodes[cell_id].children = std::mem::take(stray).into();
++                self.anonymous_cells.push(cell_id);
++                self.push_cell(doc, cell_id, false);
++            }
+         }
+-        let cell_id = super::construct::create_anonymous_box(doc, parent_id);
+-        doc.nodes[cell_id].children = stray.drain(..).map(|(node_id, _)| node_id).collect();
+-        self.anonymous_cells.push(cell_id);
+-        self.push_cell(doc, cell_id, false);
++        stray.clear();
+     }
+ 
+-    fn push_out_of_flow(&mut self, doc: &BaseDocument, node_id: NodeId) {
+-        if let Some(style) = doc.nodes[node_id].primary_styles() {
+-            let position = stylo_taffy::convert::position(style.clone_position());
+-            self.oof_children.push((node_id, position));
++    fn push_cell(&mut self, doc: &mut BaseDocument, node_id: NodeId, use_spans: bool) {
++        // A table without an explicit row still gets an anonymous first row.
++        if self.row == 0 {
++            self.start_row();
+         }
+-    }
+ 
+-    fn push_cell(&mut self, doc: &mut BaseDocument, node_id: NodeId, use_spans: bool) {
+         let node = &mut doc.nodes[node_id];
+         // https://html.spec.whatwg.org/multipage/tables.html#forming-a-table
+         let colspan: u16 = use_spans
+@@ -1684,8 +1589,7 @@ impl TableCollector {
+             end: style_helpers::span(rowspan),
+         };
+         if rowspan == 1 && style.size.height.tag() == taffy::CompactLength::LENGTH_TAG {
+-            // An anonymous row has no entry of its own.
+-            if let Some(row) = self.rows.last_mut().filter(|last| last.index == row) {
++            if let Some(row) = self.rows.last_mut() {
+                 row.is_constrained = true;
+             }
+         }
+@@ -1985,8 +1889,6 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
+ /// unwrappable text keep their min-content width, so they still widen the
+ /// table rather than paint over neighbouring cells. Nested tables qualify
+ /// when their own cells do: they relax the same way once given a width.
+-/// `display: none` leaves no box to keep a width, and nothing below it has
+-/// styles to ask (CSS Display 3 §2.5).
+ fn wraps_text_only(doc: &BaseDocument, node_id: NodeId) -> bool {
+     use style::computed_values::text_wrap_mode::T as TextWrapMode;
+     use style::values::computed::OverflowWrap;
+@@ -1996,12 +1898,6 @@ fn wraps_text_only(doc: &BaseDocument, node_id: NodeId) -> bool {
+         return true;
+     }
+     if let Some(element) = node.element_data() {
+-        if node
+-            .display_style()
+-            .is_some_and(|display| display.inside() == DisplayInside::None)
+-        {
+-            return true;
+-        }
+         // An image that CSS puts in place of the element, before it or after it.
+         if element.has_loaded_content_image()
+             || [node.before(), node.after()]
+diff --git a/crates/renderer-probe/tests/blitz_upgrade.rs b/crates/renderer-probe/tests/blitz_upgrade.rs
+index 6668f910ac..5be5935887 100644
+--- a/crates/renderer-probe/tests/blitz_upgrade.rs
++++ b/crates/renderer-probe/tests/blitz_upgrade.rs
+@@ -41,7 +41,6 @@ fn node<'a>(doc: &'a HtmlDocument, selector: &str) -> &'a Node {
+         .unwrap()
+ }
+ 
+-#[track_caller]
+ fn close(actual: f32, expected: f32) {
+     assert!((actual - expected).abs() <= 1.0, "{actual} != {expected}");
+ }
+@@ -2235,152 +2234,6 @@ fn block_cells_of_a_row_stack_in_one_anonymous_cell() {
+     close(b_pos.y, a_pos.y + a.final_layout().size.height);
+ }
+ 
+-/// Where the element `selector` finds starts, and its size.
+-fn place(doc: &HtmlDocument, selector: &str) -> (f32, f32, f32, f32) {
+-    let node = node(doc, selector);
+-    let (at, size) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
+-    (at.x, at.y, size.width, size.height)
+-}
+-
+-#[test]
+-fn table_parts_with_another_display_keep_their_place() {
+-    // A responsive email turns rows, row groups or cells into blocks or tables
+-    // on a narrow screen. CSS 2.2 §17.2.1 puts anonymous rows and cells around
+-    // them. Two rows of two cells, 20px high, are as Chromium lays them out.
+-    let table = "<table style='width:200px;border-spacing:0'><tbody>
+-         <tr><td><p id='a'>A</p></td><td><p id='b'>B</p></td></tr>
+-         <tr><td><p id='c'>C</p></td><td><p id='d'>D</p></td></tr></tbody></table>";
+-    for (rule, side_by_side) in [
+-        ("tr{display:table;width:100%}", true),
+-        ("tr{display:inline-table;width:100%}", true),
+-        ("tr{display:block}", true),
+-        ("tbody{display:table;width:100%}", true),
+-        ("tbody{display:block}", true),
+-        ("tbody,tr{display:block}", true),
+-        ("td{display:table;width:100%}", false),
+-        ("td{display:table-row}", false),
+-        ("tr,td{display:block}", false),
+-        ("tbody,tr,td{display:block}", false),
+-        ("tr{display:table-cell}", true),
+-    ] {
+-        let doc = document(&format!(
+-            "<style>p{{margin:0;height:20px}}{rule}</style>{table}"
+-        ));
+-        let [a, b, c, d] = ["#a", "#b", "#c", "#d"].map(|id| place(&doc, id));
+-        for (name, cell) in [("a", a), ("b", b), ("c", c), ("d", d)] {
+-            assert!(cell.2 > 5.0 && cell.3 >= 19.0, "{rule}: {name} is {cell:?}");
+-        }
+-        if side_by_side {
+-            assert!(b.0 >= a.0 + a.2 - 1.0, "{rule}: {a:?} {b:?}");
+-            close(b.1, a.1);
+-        } else {
+-            close(b.0, a.0);
+-            assert!(b.1 >= a.1 + a.3 - 1.0, "{rule}: {a:?} {b:?}");
+-        }
+-        if rule == "tr{display:table-cell}" {
+-            // Both rows are cells of one anonymous row.
+-            close(c.1, a.1);
+-            assert!(c.0 >= b.0 + b.2 - 1.0, "{rule}: {b:?} {c:?}");
+-        } else {
+-            close(c.0, a.0);
+-            assert!(c.1 >= b.1 + b.3 - 1.0, "{rule}: {b:?} {c:?}");
+-        }
+-        close(d.1 - c.1, b.1 - a.1);
+-    }
+-}
+-
+-#[test]
+-fn missing_table_rows_and_cells_are_generated() {
+-    // The rules of CSS Tables 3 §2.2.1, after WPT's css-tables/table-model-fixup.
+-    let style = "<style>x-table{display:table;border-spacing:0}x-tbody{display:table-row-group}
+-         x-tr{display:table-row}x-td{display:table-cell}x-col{display:table-column}
+-         x-caption{display:table-caption}
+-         span{display:inline-block}</style>";
+-    let laid_out = |html: &str| document(&format!("{style}{html}"));
+-
+-    // Consecutive children of a table that belong elsewhere share a row.
+-    let cells = "<x-td id='a' style='width:50%'>1</x-td>
+-         <x-td id='b' style='width:50px;height:100px'>2</x-td>";
+-    let missing = laid_out(&format!("<x-table>{cells}</x-table>"));
+-    let written = laid_out(&format!("<x-table><x-tr>{cells}</x-tr></x-table>"));
+-    for id in ["#a", "#b"] {
+-        assert_eq!(place(&missing, id), place(&written, id));
+-    }
+-    close(place(&missing, "#a").3, 100.0);
+-
+-    // So do those of a row group, in which each run between cells is a cell.
+-    let doc = laid_out(
+-        "<x-table><x-tbody>
+-         <span id='a'>1</span><x-col style='width:100px'></x-col><x-td id='b'>2</x-td>
+-         <span id='c'>3</span><x-caption id='d'>x</x-caption></x-tbody>
+-         <x-col style='width:50px'></x-col><x-col style='width:50px'></x-col>
+-         <x-col style='width:50px'></x-col></x-table>",
+-    );
+-    let [a, b, c, d] = ["#a", "#b", "#c", "#d"].map(|id| place(&doc, id));
+-    close(b.0 - a.0, 50.0);
+-    close(c.0 - a.0, 100.0);
+-    close(d.0, c.0);
+-    assert!(d.1 >= c.1 + c.3 - 1.0, "{c:?} {d:?}");
+-
+-    // A row of its own ends the run: what follows starts another.
+-    let doc = laid_out(
+-        "<x-table><x-td id='a'>1</x-td><x-tr><x-td id='b'>2</x-td></x-tr><x-td id='c'>3</x-td></x-table>",
+-    );
+-    let [a, b, c] = ["#a", "#b", "#c"].map(|id| place(&doc, id));
+-    close(b.0, a.0);
+-    close(c.0, a.0);
+-    close(b.1, a.1 + a.3);
+-    close(c.1, b.1 + b.3);
+-
+-    // White space goes between table parts and stays between other content.
+-    let doc = laid_out(
+-        "<x-table><x-tr> <span id='a'>A</span> <span id='b'>B</span> </x-tr></x-table>
+-         <pre><x-table>\n\n<x-tr>\n<x-td id='c'>C</x-td>\n</x-tr>\n</x-table></pre>",
+-    );
+-    let [a, b] = ["#a", "#b"].map(|id| place(&doc, id));
+-    assert!(b.0 > a.0 + a.2 + 1.0, "{a:?} {b:?}");
+-    let table = place(&doc, "pre x-table");
+-    close(table.3, place(&doc, "#c").3);
+-
+-    // Text alone in a table, a row group or a row gets a cell too.
+-    for html in [
+-        "<x-table id='t'>text</x-table>",
+-        "<x-table id='t'><x-tbody>text</x-tbody></x-table>",
+-        "<x-table id='t'><x-tr>text</x-tr></x-table>",
+-        "<x-table id='t'><i style='display:contents'>text</i></x-table>",
+-    ] {
+-        let table = place(&laid_out(html), "#t");
+-        assert!(table.2 > 10.0 && table.3 > 10.0, "{html}: {table:?}");
+-    }
+-}
+-
+-#[test]
+-fn table_parts_follow_a_display_that_changes() {
+-    // A reader made narrower or wider switches a message's rows between rows
+-    // and tables, and back, on the document it has.
+-    let mut doc = document(
+-        "<style>@media (max-width:300px){tr{display:table;width:100%}}</style>
+-         <table style='width:100%;border-spacing:0'><tr><td id='a'>A</td><td id='b'>B</td></tr>
+-         <tr><td id='c'>A longer word</td><td id='d'>D</td></tr></table>",
+-    );
+-    let places = |doc: &HtmlDocument| ["#a", "#b", "#c", "#d"].map(|id| place(doc, id));
+-    let wide = places(&doc);
+-    close(wide[1].0, wide[3].0);
+-    for _ in 0..2 {
+-        doc.set_viewport(Viewport::new(250, 300, 1.0, ColorScheme::Light));
+-        doc.resolve(0.0);
+-        let narrow = places(&doc);
+-        assert!(
+-            (narrow[1].0 - narrow[3].0).abs() > 5.0,
+-            "each row has columns of its own: {narrow:?}"
+-        );
+-        close(narrow[2].1, narrow[0].1 + narrow[0].3);
+-        doc.set_viewport(Viewport::new(400, 300, 1.0, ColorScheme::Light));
+-        doc.resolve(0.0);
+-        assert_eq!(places(&doc), wide);
+-    }
+-}
+-
+ #[test]
+ fn auto_columns_share_width_in_proportion_to_their_range() {
+     // Chromium gives each auto column its min-content width plus the same
+@@ -2561,41 +2414,6 @@ fn captions_sit_above_the_grid_outside_the_table_border() {
+     assert_eq!((red.1, red.3), (20, 57), "{red:?}");
+ }
+ 
+-#[test]
+-fn hidden_parts_of_a_cell_do_not_keep_it_wide() {
+-    // CSS Display 3 §2.5: `display: none` leaves no boxes for the element and
+-    // all below it, so the long word is all the cell holds, and breaks.
+-    let word = "letters".repeat(40);
+-    for hidden in [
+-        "<div style='display:none'><b>more</b></div>",
+-        "<table style='display:none'><tr><td>more</td></tr></table>",
+-        "<div style='display:none;width:700px'>more</div>",
+-        "<img style='display:none' width=700 height=10>",
+-    ] {
+-        let doc = document(&format!(
+-            "<table style='border-spacing:0;max-width:100%;overflow-wrap:break-word'>
+-             <tr><td id='a'>{word}{hidden}</td></tr></table>"
+-        ));
+-        let cell = node(&doc, "#a").final_layout().size;
+-        close(cell.width, 400.0);
+-        assert!(cell.height > 40.0, "the word takes several lines");
+-    }
+-    // `display: contents` takes away the element's box alone, as on every
+-    // `<picture>`. What is in it keeps its width.
+-    let image = "<img width=700 height=10 style='max-width:none'>";
+-    for shown in [
+-        format!("<picture>{image}</picture>"),
+-        format!("<span style='display:contents'>{image}</span>"),
+-    ] {
+-        let doc = document(&format!(
+-            "<table style='border-spacing:0;max-width:100%;overflow-wrap:break-word'>
+-             <tr><td id='a'>{shown}</td><td id='b'>{word}</td></tr></table>"
+-        ));
+-        close(node(&doc, "#a").final_layout().size.width, 700.0);
+-        close(node(&doc, "#b").absolute_position(0.0, 0.0).x, 700.0);
+-    }
+-}
+-
+ #[test]
+ fn table_parts_outside_a_table_get_an_anonymous_table() {
+     // CSS 2.1 §17.2.1: the rows of a table made `display: block` stack in an
+diff --git a/patches/blitz/0071-hidden-parts-of-a-cell.patch b/patches/blitz/0071-hidden-parts-of-a-cell.patch
+deleted file mode 100644
+index d9099c6585..0000000000
+--- a/patches/blitz/0071-hidden-parts-of-a-cell.patch
++++ /dev/null
+@@ -1,26 +0,0 @@
+-diff --git a/crates/blitz-dom/src/layout/table.rs b/crates/blitz-dom/src/layout/table.rs
+-index c4d79f10c5..d972e9facf 100644
+---- a/crates/blitz-dom/src/layout/table.rs
+-+++ b/crates/blitz-dom/src/layout/table.rs
+-@@ -1889,6 +1889,8 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
+- /// unwrappable text keep their min-content width, so they still widen the
+- /// table rather than paint over neighbouring cells. Nested tables qualify
+- /// when their own cells do: they relax the same way once given a width.
+-+/// `display: none` leaves no box to keep a width, and nothing below it has
+-+/// styles to ask (CSS Display 3 §2.5).
+- fn wraps_text_only(doc: &BaseDocument, node_id: NodeId) -> bool {
+-     use style::computed_values::text_wrap_mode::T as TextWrapMode;
+-     use style::values::computed::OverflowWrap;
+-@@ -1898,6 +1900,12 @@ fn wraps_text_only(doc: &BaseDocument, node_id: NodeId) -> bool {
+-         return true;
+-     }
+-     if let Some(element) = node.element_data() {
+-+        if node
+-+            .display_style()
+-+            .is_some_and(|display| display.inside() == DisplayInside::None)
+-+        {
+-+            return true;
+-+        }
+-         // An image that CSS puts in place of the element, before it or after it.
+-         if element.has_loaded_content_image()
+-             || [node.before(), node.after()]
+diff --git a/patches/blitz/0072-boxes-a-table-is-missing.patch b/patches/blitz/0072-boxes-a-table-is-missing.patch
+deleted file mode 100644
+index fc8bfec9ce..0000000000
+--- a/patches/blitz/0072-boxes-a-table-is-missing.patch
++++ /dev/null
+@@ -1,530 +0,0 @@
+-diff --git a/crates/blitz-dom/src/layout/table.rs b/crates/blitz-dom/src/layout/table.rs
+-index ad76a7c17b..0cc8a6fe27 100644
+---- a/crates/blitz-dom/src/layout/table.rs
+-+++ b/crates/blitz-dom/src/layout/table.rs
+-@@ -27,6 +27,7 @@ use taffy::{
+- };
+- 
+- use crate::BaseDocument;
+-+use crate::node::SpecialElementData;
+- 
+- use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
+- use super::resolve_calc_value;
+-@@ -293,8 +294,8 @@ pub struct TableRow {
+-     pub height: Option<f32>,
+-     pub group: Option<NodeId>,
+-     pub is_constrained: bool,
+--    /// Zero-based grid row. A table may also have an anonymous first row for
+--    /// cells outside any `<tr>`, which has no entry here.
+-+    /// Zero-based grid row. The anonymous rows of children outside any row have
+-+    /// no entry here.
+-     pub index: u16,
+- }
+- 
+-@@ -624,30 +625,23 @@ pub(crate) fn build_table_context(
+-         columns: 0,
+-         anonymous_cells: Vec::new(),
+-     };
+-+    let parts = table_parts(doc, &children, false);
+-     // Only the first header group renders before the other rows and only the
+-     // first footer group after them; later ones are ordinary row groups in
+-     // document order (CSS 2.1 §17.2).
+--    let first_group = |doc: &BaseDocument, inside: DisplayInside| {
+--        children
+--            .iter()
+--            .copied()
+--            .find(|&id| doc.nodes[id].display_style().map(|d| d.inside()) == Some(inside))
+-+    let first_group = |inside: DisplayInside| {
+-+        parts.iter().position(|part| {
+-+            matches!(part, TablePart::Child(_, ChildBox::RowGroup(group)) if *group == inside)
+-+        })
+-     };
+--    let header = first_group(doc, DisplayInside::TableHeaderGroup);
+--    let footer = first_group(doc, DisplayInside::TableFooterGroup);
+--    for order in 0..3 {
+--        for child_id in children.iter().copied() {
+--            let child_order = if Some(child_id) == header {
+--                0
+--            } else if Some(child_id) == footer {
+--                2
+--            } else {
+--                1
+--            };
+--            if child_order == order {
+--                collector.collect(doc, child_id);
+--            }
+--        }
+-+    let header = first_group(DisplayInside::TableHeaderGroup);
+-+    let footer = first_group(DisplayInside::TableFooterGroup);
+-+    let order = header
+-+        .into_iter()
+-+        .chain((0..parts.len()).filter(|&part| Some(part) != header && Some(part) != footer))
+-+        .chain(footer);
+-+    for part in order {
+-+        collector.collect(doc, table_root_node_id, &parts[part]);
+-     }
+-     let TableCollector {
+-         row: row_count,
+-@@ -1012,27 +1006,148 @@ pub(crate) fn build_table_context(
+-     )
+- }
+- 
+--/// Whether a row's child is in-flow content that isn't a cell, which the
+--/// table wraps in an anonymous cell.
+--fn is_stray_row_content(doc: &BaseDocument, node_id: NodeId) -> bool {
+-+/// What a child of a table, a row group or a row is to the table model.
+-+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-+enum ChildBox {
+-+    /// No box: `display: none`, a comment.
+-+    Nothing,
+-+    /// White space, which counts only between other content.
+-+    Space,
+-+    OutOfFlow,
+-+    Caption,
+-+    Column,
+-+    RowGroup(DisplayInside),
+-+    Row,
+-+    Cell,
+-+    /// Any other content: text, blocks, whole tables.
+-+    Content,
+-+}
+-+
+-+fn child_box(doc: &BaseDocument, node_id: NodeId) -> ChildBox {
+-     let node = &doc.nodes[node_id];
+-+    if node.is_text_node() {
+-+        return if node.is_whitespace_node() {
+-+            ChildBox::Space
+-+        } else {
+-+            ChildBox::Content
+-+        };
+-+    }
+-     if !node.is_element() {
+--        return false;
+-+        return ChildBox::Nothing;
+-     }
+-     let Some(style) = node.primary_styles() else {
+--        return false;
+-+        return ChildBox::Nothing;
+-     };
+-     let display = style.clone_display();
+--    display.outside() != DisplayOutside::None
+--        && display.outside() != DisplayOutside::TableCaption
+--        && !style.clone_position().is_absolutely_positioned()
+--        && matches!(
+--            display.inside(),
+--            DisplayInside::Flow
+--                | DisplayInside::FlowRoot
+--                | DisplayInside::Flex
+--                | DisplayInside::Grid
+--        )
+-+    if display.inside() == DisplayInside::None {
+-+        return ChildBox::Nothing;
+-+    }
+-+    if style.clone_position().is_absolutely_positioned() {
+-+        return ChildBox::OutOfFlow;
+-+    }
+-+    if display.outside() == DisplayOutside::TableCaption {
+-+        return ChildBox::Caption;
+-+    }
+-+    match display.inside() {
+-+        DisplayInside::TableRowGroup
+-+        | DisplayInside::TableHeaderGroup
+-+        | DisplayInside::TableFooterGroup => ChildBox::RowGroup(display.inside()),
+-+        DisplayInside::TableRow => ChildBox::Row,
+-+        DisplayInside::TableCell => ChildBox::Cell,
+-+        DisplayInside::TableColumn | DisplayInside::TableColumnGroup => ChildBox::Column,
+-+        _ => ChildBox::Content,
+-+    }
+-+}
+-+
+-+/// Rows, row groups and `display: contents` have no box that is laid out: the
+-+/// table lays out their cells itself. One that had a box before, as a table or
+-+/// a block, lets go of what was made for it.
+-+fn release_box(doc: &mut BaseDocument, node_id: NodeId) {
+-+    let node = &mut doc.nodes[node_id];
+-+    node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+-+    if node.layout_children.borrow_mut().take().is_none() {
+-+        return;
+-+    }
+-+    node.flags.reset_construction_flags();
+-+    let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
+-+    if let Some(element) = node.element_data_mut() {
+-+        element.take_inline_layout();
+-+        if matches!(element.special_data, SpecialElementData::TableRoot(_)) {
+-+            element.special_data = SpecialElementData::None;
+-+        }
+-+    }
+-+    for anonymous_id in anonymous_blocks {
+-+        doc.deallocate_anonymous_block(anonymous_id);
+-+    }
+-+}
+-+
+-+/// The children that `node_ids` stand for: a `display: contents` element has
+-+/// no box, and its children take its place.
+-+fn boxes_of(doc: &mut BaseDocument, node_ids: &[NodeId], boxes: &mut Vec<(NodeId, ChildBox)>) {
+-+    for &node_id in node_ids {
+-+        let is_contents = doc.nodes[node_id].is_element()
+-+            && doc.nodes[node_id]
+-+                .display_style()
+-+                .is_some_and(|display| display.inside() == DisplayInside::Contents);
+-+        if is_contents {
+-+            release_box(doc, node_id);
+-+            let children = std::mem::take(&mut doc.nodes[node_id].children);
+-+            boxes_of(doc, &children, boxes);
+-+            doc.nodes[node_id].children = children;
+-+            continue;
+-+        }
+-+        let child = child_box(doc, node_id);
+-+        if child == ChildBox::Nothing {
+-+            doc.nodes[node_id].remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+-+        } else {
+-+            boxes.push((node_id, child));
+-+        }
+-+    }
+-+}
+-+
+-+/// A part of a table or of a row group.
+-+enum TablePart {
+-+    Child(NodeId, ChildBox),
+-+    /// Consecutive children that don't belong there, which share one
+-+    /// anonymous row.
+-+    AnonymousRow(Vec<(NodeId, ChildBox)>),
+-+}
+-+
+-+/// The parts a table, or one of its row groups, has once its missing rows are
+-+/// generated (CSS 2.2 §17.2.1, CSS Tables 3 §2.2.1).
+-+fn table_parts(doc: &mut BaseDocument, children: &[NodeId], is_group: bool) -> Vec<TablePart> {
+-+    let mut boxes = Vec::with_capacity(children.len());
+-+    boxes_of(doc, children, &mut boxes);
+-+    let mut parts = Vec::with_capacity(boxes.len());
+-+    let mut run = Vec::new();
+-+    let end_run = |run: &mut Vec<_>, parts: &mut Vec<_>| {
+-+        if !run.is_empty() {
+-+            parts.push(TablePart::AnonymousRow(std::mem::take(run)));
+-+        }
+-+    };
+-+    for (node_id, child) in boxes {
+-+        let belongs = match child {
+-+            ChildBox::Row => true,
+-+            // Only a table has columns. Elsewhere one stands for nothing.
+-+            ChildBox::Column if is_group => continue,
+-+            // It takes no room, so it neither starts a run nor ends one.
+-+            ChildBox::OutOfFlow => {
+-+                parts.push(TablePart::Child(node_id, child));
+-+                continue;
+-+            }
+-+            ChildBox::Space if run.is_empty() => continue,
+-+            ChildBox::RowGroup(_) | ChildBox::Caption | ChildBox::Column => !is_group,
+-+            _ => false,
+-+        };
+-+        if belongs {
+-+            end_run(&mut run, &mut parts);
+-+            parts.push(TablePart::Child(node_id, child));
+-+        } else {
+-+            run.push((node_id, child));
+-+        }
+-+    }
+-+    end_run(&mut run, &mut parts);
+-+    parts
+- }
+- 
+- /// Collect `<col>` elements (and `display: table-column` elements) along with their
+-@@ -1357,167 +1472,147 @@ impl TableCollector {
+-         }
+-     }
+- 
+--    fn collect(&mut self, doc: &mut BaseDocument, node_id: NodeId) {
+--        let node = &mut doc.nodes[node_id];
+--
+--        if !node.is_element() {
+--            return;
+-+    /// Take in a part of `parent_id`, the table or one of its row groups.
+-+    fn collect(&mut self, doc: &mut BaseDocument, parent_id: NodeId, part: &TablePart) {
+-+        match part {
+-+            TablePart::AnonymousRow(boxes) => {
+-+                self.start_row();
+-+                self.fill_row(doc, parent_id, boxes);
+-+            }
+-+            &TablePart::Child(node_id, child) => match child {
+-+                ChildBox::RowGroup(_) => self.collect_group(doc, node_id),
+-+                ChildBox::Row => self.collect_row(doc, node_id),
+-+                ChildBox::Caption => self.captions.push(node_id),
+-+                ChildBox::OutOfFlow => self.push_out_of_flow(doc, node_id),
+-+                // Columns, which `collect_columns` has taken in.
+-+                _ => doc.nodes[node_id]
+-+                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX),
+-+            },
+-         }
+-+    }
+- 
+--        let Some(display) = node.primary_styles().map(|s| s.clone_display()) else {
+--            #[cfg(feature = "tracing")]
+--            tracing::info!("Ignoring table descendent because it has no styles");
+--            return;
+--        };
+--
+--        if display.outside() == DisplayOutside::None {
+--            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+--            return;
+-+    fn collect_group(&mut self, doc: &mut BaseDocument, node_id: NodeId) {
+-+        let group_borders = self
+-+            .collapse
+-+            .then(|| {
+-+                doc.nodes[node_id]
+-+                    .primary_styles()
+-+                    .map(|s| border_candidates(&s, 4, node_id))
+-+            })
+-+            .flatten();
+-+        release_box(doc, node_id);
+-+        let first_row = self.row;
+-+        let first_row_index = self.rows.len();
+-+        let first_cell = self.cells.len();
+-+        let children = std::mem::take(&mut doc.nodes[node_id].children);
+-+        for part in table_parts(doc, &children, true) {
+-+            self.collect(doc, node_id, &part);
+-+        }
+-+        doc.nodes[node_id].children = children;
+-+        for row in &mut self.rows[first_row_index..] {
+-+            row.group.get_or_insert(node_id);
+-+        }
+-+        // HTML's "ending a row group": rowspans stop at the group's last
+-+        // row, so the next group starts with no occupied slots.
+-+        for cell in &mut self.cells[first_cell..] {
+-+            cell.rowspan = cell.rowspan.min(self.row.saturating_sub(cell.row).max(1));
+-+        }
+-+        self.occupied.fill(0);
+-+        if let Some(borders) = group_borders {
+-+            if self.row > first_row {
+-+                self.groups.push((first_row, self.row - 1, borders));
+-+            }
+-         }
+-+    }
+- 
+--        let position = node.primary_styles().unwrap().clone_position();
+--        if position.is_absolutely_positioned() {
+--            self.oof_children
+--                .push((node_id, stylo_taffy::convert::position(position)));
+--            return;
+-+    fn collect_row(&mut self, doc: &mut BaseDocument, node_id: NodeId) {
+-+        release_box(doc, node_id);
+-+        let node = &doc.nodes[node_id];
+-+        let row_borders = self
+-+            .collapse
+-+            .then(|| {
+-+                node.primary_styles()
+-+                    .map(|s| border_candidates(&s, 5, node_id))
+-+            })
+-+            .flatten();
+-+        let height = node.primary_styles().and_then(|s| {
+-+            let h = table_taffy_style(&s, self.wm).size.height;
+-+            (h.tag() == taffy::CompactLength::LENGTH_TAG).then(|| h.value())
+-+        });
+-+        self.start_row();
+-+        let index = self.row - 1;
+-+        self.rows.push(TableRow {
+-+            node_id,
+-+            height,
+-+            is_constrained: height.is_some(),
+-+            group: None,
+-+            index,
+-+        });
+-+        if let Some(borders) = row_borders {
+-+            self.row_borders.push((index, borders));
+-         }
+--        match display.inside() {
+--            DisplayInside::TableRowGroup
+--            | DisplayInside::TableHeaderGroup
+--            | DisplayInside::TableFooterGroup
+--            | DisplayInside::Contents => {
+--                let group_borders = (self.collapse && display.inside() != DisplayInside::Contents)
+--                    .then(|| {
+--                        node.primary_styles()
+--                            .map(|s| border_candidates(&s, 4, node_id))
+--                    })
+--                    .flatten();
+--                let first_row = self.row;
+--                let first_row_index = self.rows.len();
+--                let first_cell = self.cells.len();
+--                let children = std::mem::take(&mut doc.nodes[node_id].children);
+--                for child_id in children.iter().copied() {
+--                    doc.nodes[child_id]
+--                        .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+--                    self.collect(doc, child_id);
+--                }
+--                doc.nodes[node_id].children = children;
+--                if display.inside() != DisplayInside::Contents {
+--                    for row in &mut self.rows[first_row_index..] {
+--                        row.group.get_or_insert(node_id);
+--                    }
+--                    // HTML's "ending a row group": rowspans stop at the group's last
+--                    // row, so the next group starts with no occupied slots.
+--                    for cell in &mut self.cells[first_cell..] {
+--                        cell.rowspan = cell.rowspan.min(self.row.saturating_sub(cell.row).max(1));
+--                    }
+--                    self.occupied.fill(0);
+--                }
+--                if let Some(borders) = group_borders {
+--                    if self.row > first_row {
+--                        self.groups.push((first_row, self.row - 1, borders));
+--                    }
+--                }
+--            }
+--            DisplayInside::TableRow => {
+--                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+--                let row_borders = self
+--                    .collapse
+--                    .then(|| {
+--                        node.primary_styles()
+--                            .map(|s| border_candidates(&s, 5, node_id))
+--                    })
+--                    .flatten();
+--                let height = node.primary_styles().and_then(|s| {
+--                    let h = table_taffy_style(&s, self.wm).size.height;
+--                    (h.tag() == taffy::CompactLength::LENGTH_TAG).then(|| h.value())
+--                });
+--                self.start_row();
+--                let index = self.row - 1;
+--                self.rows.push(TableRow {
+--                    node_id,
+--                    height,
+--                    is_constrained: height.is_some(),
+--                    group: None,
+--                    index,
+--                });
+--                if let Some(borders) = row_borders {
+--                    self.row_borders.push((index, borders));
+--                }
+- 
+--                let children = std::mem::take(&mut doc.nodes[node_id].children);
+--                // Consecutive children that aren't cells share one anonymous
+--                // cell (CSS 2.1 §17.2.1), in which they lay out as blocks: a
+--                // responsive email's `display: block` cells stack.
+--                let mut stray = Vec::new();
+--                for child_id in children.iter().copied() {
+--                    let child = &doc.nodes[child_id];
+--                    if is_stray_row_content(doc, child_id) {
+--                        stray.push(child_id);
+--                    } else if child.is_element()
+--                        || child.is_text_node() && !child.is_collapsible_whitespace_node()
+--                    {
+--                        self.push_stray_content(doc, node_id, &mut stray);
+--                        self.collect(doc, child_id);
+--                    }
+--                }
+--                self.push_stray_content(doc, node_id, &mut stray);
+--                doc.nodes[node_id].children = children;
+--            }
+--            DisplayInside::TableCell => self.push_cell(doc, node_id, true),
+--            DisplayInside::Flow
+--            | DisplayInside::FlowRoot
+--            | DisplayInside::Flex
+--            | DisplayInside::Grid => {
+--                if display.outside() == DisplayOutside::TableCaption {
+--                    self.captions.push(node_id);
+--                } else {
+--                    // CSS table fixup wraps an otherwise invalid child in
+--                    // anonymous row/cell boxes. Floats blockify `display:
+--                    // table-cell` elements into flow boxes, which is common in
+--                    // responsive email layouts. Treat the existing node as the
+--                    // anonymous grid cell so its complete subtree still lays out.
+--                    self.push_cell(doc, node_id, false);
+-+        let children = std::mem::take(&mut doc.nodes[node_id].children);
+-+        let mut boxes = Vec::with_capacity(children.len());
+-+        boxes_of(doc, &children, &mut boxes);
+-+        self.fill_row(doc, node_id, &boxes);
+-+        doc.nodes[node_id].children = children;
+-+    }
+-+
+-+    /// Fill the current row with the cells among `boxes`. Consecutive ones
+-+    /// that aren't cells share an anonymous cell, in which they lay out as
+-+    /// they would in any block: a responsive email's `display: block` cells
+-+    /// stack, and rows or cells there get the table they miss.
+-+    fn fill_row(
+-+        &mut self,
+-+        doc: &mut BaseDocument,
+-+        parent_id: NodeId,
+-+        boxes: &[(NodeId, ChildBox)],
+-+    ) {
+-+        let mut stray = Vec::new();
+-+        for &(node_id, child) in boxes {
+-+            match child {
+-+                ChildBox::Cell => {
+-+                    self.push_stray_content(doc, parent_id, &mut stray);
+-+                    self.push_cell(doc, node_id, true);
+-                 }
+--            }
+--            DisplayInside::TableColumnGroup | DisplayInside::TableColumn | DisplayInside::Table => {
+--                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+--                //Ignore
+--            }
+--            DisplayInside::None => {
+--                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+--                // Ignore
+-+                ChildBox::OutOfFlow => self.push_out_of_flow(doc, node_id),
+-+                ChildBox::Column => {}
+-+                ChildBox::Space if stray.is_empty() => {}
+-+                _ => stray.push((node_id, child)),
+-             }
+-         }
+-+        self.push_stray_content(doc, parent_id, &mut stray);
+-     }
+- 
+--    /// Lay out a row's run of `stray` children that aren't cells as one cell:
+--    /// the child itself when it is alone, else an anonymous block around them.
+-+    /// Put a run of `stray` content into an anonymous cell.
+-     fn push_stray_content(
+-         &mut self,
+-         doc: &mut BaseDocument,
+--        row_id: NodeId,
+--        stray: &mut Vec<NodeId>,
+-+        parent_id: NodeId,
+-+        stray: &mut Vec<(NodeId, ChildBox)>,
+-     ) {
+--        match stray.len() {
+--            0 => {}
+--            1 => self.collect(doc, stray[0]),
+--            _ => {
+--                let cell_id = super::construct::create_anonymous_box(doc, row_id);
+--                doc.nodes[cell_id].children = std::mem::take(stray).into();
+--                self.anonymous_cells.push(cell_id);
+--                self.push_cell(doc, cell_id, false);
+--            }
+-+        while stray
+-+            .pop_if(|(_, child)| *child == ChildBox::Space)
+-+            .is_some()
+-+        {}
+-+        if stray.is_empty() {
+-+            return;
+-         }
+--        stray.clear();
+-+        let cell_id = super::construct::create_anonymous_box(doc, parent_id);
+-+        doc.nodes[cell_id].children = stray.drain(..).map(|(node_id, _)| node_id).collect();
+-+        self.anonymous_cells.push(cell_id);
+-+        self.push_cell(doc, cell_id, false);
+-     }
+- 
+--    fn push_cell(&mut self, doc: &mut BaseDocument, node_id: NodeId, use_spans: bool) {
+--        // A table without an explicit row still gets an anonymous first row.
+--        if self.row == 0 {
+--            self.start_row();
+-+    fn push_out_of_flow(&mut self, doc: &BaseDocument, node_id: NodeId) {
+-+        if let Some(style) = doc.nodes[node_id].primary_styles() {
+-+            let position = stylo_taffy::convert::position(style.clone_position());
+-+            self.oof_children.push((node_id, position));
+-         }
+-+    }
+- 
+-+    fn push_cell(&mut self, doc: &mut BaseDocument, node_id: NodeId, use_spans: bool) {
+-         let node = &mut doc.nodes[node_id];
+-         // https://html.spec.whatwg.org/multipage/tables.html#forming-a-table
+-         let colspan: u16 = use_spans
+-@@ -1589,7 +1684,8 @@ impl TableCollector {
+-             end: style_helpers::span(rowspan),
+-         };
+-         if rowspan == 1 && style.size.height.tag() == taffy::CompactLength::LENGTH_TAG {
+--            if let Some(row) = self.rows.last_mut() {
+-+            // An anonymous row has no entry of its own.
+-+            if let Some(row) = self.rows.last_mut().filter(|last| last.index == row) {
+-                 row.is_constrained = true;
+-             }
+-         }
+diff --git a/patches/blitz/README.md b/patches/blitz/README.md
+index fa83386960..74730af943 100644
+--- a/patches/blitz/README.md
++++ b/patches/blitz/README.md
+@@ -86,8 +86,6 @@ run only in such a build.
+ | 0060 text without spare room | Keep the layout of a text, and of a list marker outside its item, in exactly the room it takes. Parley's lists grow by doubling while a text is shaped and its lines are broken. Only a text whose number of lines changed is copied. Drop when `text_and_markers_keep_no_spare_room` passes without it. |
+ | 0067 boxes on device pixels | Layout is rounded to device pixels instead of CSS pixels, and a border that shows takes a whole number of them, at least one (css-values-4, "snap a length as a border width"). At 125% or 150% a `1px` border could round to nothing on any side, so cards and rules lost their lines. |
+ | 0070 borders that touch and collapse | On top of 0067. A box that touches the inside of a border stays on that edge, or an error in the last digits puts it on the border. Collapsed borders are split and drawn in device pixels on the edges of their cells. A page isn't styled again when only the scale changes, so the widths and halves computed before are the ones drawn. Drop when `thin_borders_keep_all_four_edges_at_every_scale` and `collapsed_lines_touch_their_cells_at_every_scale` pass without it. |
+-| 0071 hidden parts of a cell | An element with `display: none` counts as nothing when a table that is too wide asks whether a cell holds only text it may break. What is below such an element has no styles, so asking it for its width stopped the layout. Drop when `hidden_parts_of_a_cell_do_not_keep_it_wide` passes without it. |
+-| 0072 boxes a table is missing | A child of a table, a row group or a row that has another display gets the anonymous row or cell around it that CSS 2.2 17.2.1 and CSS Tables 3 ask for. Such rows and cells were left out before, with all their text. A part that is laid out anew lets go of the boxes it had. Drop when `table_parts_with_another_display_keep_their_place`, `missing_table_rows_and_cells_are_generated` and `table_parts_follow_a_display_that_changes` pass without it. |
+ | 0090 SVG images load nothing | An `<image>` inside an SVG loads nothing. usvg's default resolver reads any `href` as a file path, which reached local files, devices and network shares outside the reader's resource loader. |
+ 
+ 0002–0006 are not upstream yet, except 0004's float slot clamp and shrink-to-fit
+@@ -96,7 +94,7 @@ which backports #1276's `table_needs_rebuild`, and 0005's clamped `<img>` edges,
+ backport open upstream #1201. Upstream main adds `cellspacing` and
+ `cellpadding` hints (#1366), which overlap 0003. 0007 backports upstream #1374
+ and the `<link>` part of #1318; its `@import` change is local. 0008 backports
+-upstream #1342, keeping beta.4's element transform, and open upstream #1372. 0009 to 0033, 0035 to 0044, 0047 to 0050, 0052 to 0060, 0070 to 0072 and 0090 are local, and upstream main collects selection ranges as beta.4 does. 0034 backports upstream #1375 and #1449, 0045 backports #850, 0046 backports open upstream #1668, 0051 backports #1939 and 0067 backports #1975, whose offset for text inside a pixel is left out, as beta.4 has no field for it. Upstream main paints text shadows too (#984), which overlaps 0019. Drop the backported parts
++upstream #1342, keeping beta.4's element transform, and open upstream #1372. 0009 to 0033, 0035 to 0044, 0047 to 0050, 0052 to 0060, 0070 and 0090 are local, and upstream main collects selection ranges as beta.4 does. 0034 backports upstream #1375 and #1449, 0045 backports #850, 0046 backports open upstream #1668, 0051 backports #1939 and 0067 backports #1975, whose offset for text inside a pixel is left out, as beta.4 has no field for it. Upstream main paints text shadows too (#984), which overlaps 0019. Drop the backported parts
+ when a release contains them.
+ 
+ Copied text, find in the reader and accessible names leave out generated
+@@ -181,9 +179,8 @@ boxes in padded lines, 0046's and 0047's layout parents of freed boxes,
+ 0051's marker positions and numbers, 0052's punctuation, line breaks and
+ copied text, 0053's link hit areas, split highlights and RTL paragraph
+ breaks, 0057's tall images read by rows and painted in strips, 0058's
+-marks that end inside a cluster, 0060's layouts without spare room, 0067's
+-and 0070's borders and collapsed borders at fractional scales and after a zoom,
+-0071's hidden parts of a cell, and 0072's rows and cells with another display.
++marks that end inside a cluster, 0060's layouts without spare room, and 0067's
++and 0070's borders and collapsed borders at fractional scales and after a zoom.
+ Application renderer tests cover float
+ wrapping, selection, image invalidation, caching, backgrounds, emoji, and
+ 0048's body overflow.
+diff --git a/patches/blitz/series b/patches/blitz/series
+index 114cec2e33..cf917e37a9 100644
+--- a/patches/blitz/series
++++ b/patches/blitz/series
+@@ -59,6 +59,4 @@
+ 0060-text-without-spare-room.patch
+ 0067-boxes-on-device-pixels.patch
+ 0070-borders-that-touch-and-collapse.patch
+-0071-hidden-parts-of-a-cell.patch
+-0072-boxes-a-table-is-missing.patch
+ 0090-svg-images-load-nothing.patch
+diff --git a/src/mail_render_projection.rs b/src/mail_render_projection.rs
+index d97760a863..b20d9eb32a 100644
+--- a/src/mail_render_projection.rs
++++ b/src/mail_render_projection.rs
+@@ -404,7 +404,6 @@ pub(super) fn apply_email(
+         reader.set_find_status("".into());
+         reader.set_notice("".into());
+         reader.set_destination("".into());
+-        reader.set_unshown(false);
+     }
+     crate::attachment_controller::project(host, &email, same_message);
+     ui.set_email_scroll_y(scroll);
+@@ -537,16 +536,12 @@ pub(super) fn apply_email(
+             email_renderer.borrow_mut().clear();
+             clear_reader_projection(host);
+             ui.set_selected_plain_text(scanned.text().into());
+-            show_as_text(host, email_renderer, error);
++            reader.set_notice(error.into());
++            ui.set_text_mode(true);
+             return Ok(());
+         }
+     };
+     reader.set_available(true);
+-    if reader.get_unshown() {
+-        reader.set_unshown(false);
+-        reader.set_notice("".into());
+-        ui.set_text_mode(false);
+-    }
+     // Publish readable text before it is painted, for a message that can't be.
+     ui.set_selected_plain_text(prepared.plain_text.as_str().into());
+ 
+@@ -570,9 +565,9 @@ pub(super) fn apply_email(
+                     return Ok(());
+                 }
+                 Err(error) => {
+-                    drop(renderer);
+                     clear_reader_projection(host);
+-                    show_as_text(host, email_renderer, error);
++                    reader.set_notice(error.into());
++                    ui.set_text_mode(true);
+                     return Ok(());
+                 }
+             };
+@@ -760,25 +755,6 @@ fn hide_selection(reader: &EmailReader) {
+     reader.set_selection_rects(ModelRc::default());
+ }
+ 
+-/// Show a message that couldn't be laid out or painted as text. With nothing
+-/// left of it to show, its text stays until it can be shown again.
+-pub(super) fn show_as_text(
+-    host: &ReaderRef,
+-    renderer: &Rc<RefCell<GpuEmailRenderer>>,
+-    error: String,
+-) {
+-    let reader = host.email();
+-    let unshown = !renderer.borrow().has_document();
+-    reader.set_notice(error.into());
+-    reader.set_reader_mode(false);
+-    reader.set_unshown(unshown);
+-    if unshown {
+-        // It then opens the way messages show.
+-        reader.set_default_view_applied(false);
+-    }
+-    host.ui().set_text_mode(true);
+-}
+-
+ pub(super) fn sync_reader_metadata(host: &ReaderRef, renderer: &Rc<RefCell<GpuEmailRenderer>>) {
+     let ui = host.ui();
+     let renderer = renderer.borrow();
+@@ -791,7 +767,6 @@ pub(super) fn sync_reader_metadata(host: &ReaderRef, renderer: &Rc<RefCell<GpuEm
+         clear_reader_projection(host);
+         if let Some(notice) = &renderer.notice {
+             reader.set_notice(notice.clone().into());
+-            reader.set_unshown(true);
+             ui.set_text_mode(true);
+         }
+         return;
+diff --git a/src/main.rs b/src/main.rs
+index ab419547d1..04a70ad612 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -3083,12 +3083,10 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>>
+                             );
+                         }
+                         Err(cpu_error) => {
++                            app.global::<EmailReader>()
++                                .set_notice(cpu_error.clone().into());
+                             clear_reader_projection(&ReaderRef::main(&app));
+-                            show_as_text(
+-                                &ReaderRef::main(&app),
+-                                &email_renderer_for_notifier,
+-                                cpu_error.clone(),
+-                            );
++                            app.global::<ReaderUi>().set_text_mode(true);
+                             app.set_render_status(UiMessage::detail(
+                                 "Software email render failed: {}",
+                                 cpu_error,
+@@ -3142,12 +3140,10 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>>
+                                 );
+                             }
+                             Err(cpu_error) => {
++                                app.global::<EmailReader>()
++                                    .set_notice(cpu_error.clone().into());
+                                 clear_reader_projection(&ReaderRef::main(&app));
+-                                show_as_text(
+-                                    &ReaderRef::main(&app),
+-                                    &email_renderer_for_notifier,
+-                                    cpu_error.clone(),
+-                                );
++                                app.global::<ReaderUi>().set_text_mode(true);
+                                 app.set_render_status(UiMessage::arguments(
+                                     "Blitz render failed (GPU: {}; software: {})",
+                                     gpu_error,
+@@ -5015,7 +5011,8 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>>
+                 return;
+             };
+             if !use_wgpu && let Err(error) = paint_reader(&ReaderRef::main(&app), &renderer) {
+-                show_as_text(&ReaderRef::main(&app), &renderer, error.clone());
++                app.global::<EmailReader>().set_notice(error.clone().into());
++                app.global::<ReaderUi>().set_text_mode(true);
+                 app.set_render_status(UiMessage::detail("Email resource render failed: {}", error));
+             }
+             sync_reader_metadata(&ReaderRef::main(&app), &renderer);
+@@ -7901,15 +7898,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>>
+         }
+     });
+ 
+-    let shown_app = app.as_weak();
+-    let shown_state = Rc::clone(&state);
+-    let shown_runtime = runtime.clone();
+-    app.global::<EmailReader>().on_show_again(move || {
+-        if let Some(app) = shown_app.upgrade() {
+-            reader_host::show_again(&ReaderRef::main(&app), &shown_state, &shown_runtime);
+-        }
+-    });
+-
+     let app_weak = app.as_weak();
+     let state_for_message_images = Rc::clone(&state);
+     let runtime_for_message_images = runtime.clone();
+diff --git a/src/reader_validation.rs b/src/reader_validation.rs
+index f361ee4f60..0d11860d79 100644
+--- a/src/reader_validation.rs
++++ b/src/reader_validation.rs
+@@ -1412,130 +1412,6 @@ fn finding_a_match_near_the_end_leaves_nothing_blank() {
+     view.app.hide().unwrap();
+ }
+ 
+-/// A message may have styles for a narrow reader that can't be laid out. Its
+-/// text shows there, and the message itself once the reader is wide enough.
+-#[test]
+-fn a_message_shows_as_text_only_while_its_reader_is_too_narrow() {
+-    let messages: Vec<_> = (0..3)
+-        .map(|n| {
+-            let mut message = blocks_message();
+-            message.id += n;
+-            message.thread_id = message.thread_id.map(|thread| thread + i64::from(n));
+-            message.message_id = message.message_id.map(|id| id + i64::from(n));
+-            message
+-        })
+-        .collect();
+-    let ids: Vec<_> = messages.iter().map(|message| message.id).collect();
+-    let view = SoftwareReader::new(messages);
+-    let open = |index: usize| {
+-        view.state.borrow_mut().selected_id = Some(ids[index]);
+-        view.render();
+-        assert_eq!(
+-            view.app.global::<EmailReader>().get_message_id(),
+-            ids[index]
+-        );
+-    };
+-    let (app, state) = (view.app.as_weak(), view.state.clone());
+-    let runtime = view.runtime.handle().clone();
+-    let asked = Rc::new(Cell::new(0));
+-    let counted = asked.clone();
+-    let reader = view.app.global::<EmailReader>();
+-    reader.on_show_again(move || {
+-        counted.set(counted.get() + 1);
+-        reader_host::show_again(&ReaderRef::main(&app.unwrap()), &state, &runtime);
+-    });
+-    let ui = view.app.global::<ReaderUi>();
+-    let resize = |width: u32, height: u32| {
+-        let size = slint::PhysicalSize::new(width, height);
+-        view.app.window().set_size(size);
+-        for _ in 0..3 {
+-            view.app.window().request_redraw();
+-            view.window.draw_if_needed(|r| {
+-                let mut pixels = vec![Rgb8Pixel::default(); (width * height) as usize];
+-                r.render(&mut pixels, width as usize);
+-            });
+-            std::thread::sleep(Duration::from_millis(100));
+-            slint::platform::update_timers_and_animations();
+-        }
+-    };
+-    let rendered = |when: &str| {
+-        assert!(reader.get_available(), "{when}: the message shows");
+-        assert!(!reader.get_unshown(), "{when}");
+-        assert!(!ui.get_text_mode(), "{when}: its text gives way");
+-        assert_eq!(reader.get_notice(), "", "{when}");
+-        assert!(
+-            ui.get_email_tiles().row_count() > 0,
+-            "{when}: it is painted"
+-        );
+-    };
+-    let as_text = |when: &str| {
+-        assert!(!reader.get_available(), "{when}: nothing is drawn");
+-        assert!(reader.get_unshown() && ui.get_text_mode(), "{when}");
+-        assert!(reader.get_notice().contains("plain text"), "{when}");
+-        assert!(
+-            ui.get_selected_plain_text().contains("End of message"),
+-            "{when}: its text is there"
+-        );
+-    };
+-    let (width, height) = view.size;
+-    open(0);
+-    resize(width, height);
+-    rendered("opened wide");
+-    let room = ui.get_email_viewport_width();
+-    renderer::needed_width::set(room - 50.0);
+-
+-    resize(width - 400, height);
+-    assert!(ui.get_email_viewport_width() < room - 50.0);
+-    as_text("narrower while it is open");
+-    assert_eq!(asked.get(), 0, "it was laid out, and failed, once");
+-    resize(width - 440, height);
+-    as_text("narrower still");
+-    assert_eq!(asked.get(), 1, "another width is tried");
+-    resize(width - 440, height - 200);
+-    as_text("lower");
+-    assert_eq!(asked.get(), 1, "a lower reader is no other width");
+-    // While the window's edge is dragged, nothing is tried until it rests. A
+-    // step that took too long on a busy machine is a rest, so it drags again.
+-    let dragged = (0..20).any(|_| {
+-        let before = asked.get();
+-        let mut longest = Duration::ZERO;
+-        for step in 0..10 {
+-            let begun = Instant::now();
+-            let size = slint::PhysicalSize::new(width - 441 - step, height);
+-            view.app.window().set_size(size);
+-            slint::platform::update_timers_and_animations();
+-            std::thread::sleep(Duration::from_millis(20));
+-            longest = longest.max(begun.elapsed());
+-        }
+-        let tried = asked.get() - before;
+-        resize(width - 450, height);
+-        longest < Duration::from_millis(75) && {
+-            assert_eq!(tried, 0, "nothing is tried during a drag");
+-            assert_eq!(asked.get(), before + 1, "it is tried once it rests");
+-            true
+-        }
+-    });
+-    assert!(dragged, "no drag was quick enough");
+-    as_text("dragged");
+-    resize(width, height);
+-    rendered("wide again");
+-
+-    // Opened while the reader is too narrow.
+-    resize(width - 400, height);
+-    open(1);
+-    as_text("opened narrow");
+-    resize(width, height);
+-    rendered("opened narrow, then wide");
+-
+-    // Another message starts without the mark.
+-    resize(width - 400, height);
+-    as_text("narrow again");
+-    renderer::needed_width::set(0.0);
+-    open(2);
+-    rendered("the next message");
+-    view.app.hide().unwrap();
+-}
+-
+ /// A message is loaded again when its remote images are allowed, say. It goes
+ /// on showing the same part, which the pane has no reason to tell again.
+ #[test]
+diff --git a/src/reader_window.rs b/src/reader_window.rs
+index d584c2cd00..ba7a8d1d25 100644
+--- a/src/reader_window.rs
++++ b/src/reader_window.rs
+@@ -469,7 +469,8 @@ fn resources_ready(id: u64) {
+     if !reader.window.get_render_suspended()
+         && let Err(error) = paint_reader(&host, &reader.renderer)
+     {
+-        show_as_text(&host, &reader.renderer, error);
++        host.email().set_notice(error.into());
++        host.ui().set_text_mode(true);
+     }
+     sync_reader_metadata(&host, &reader.renderer);
+     host.window().request_redraw();
+@@ -963,7 +964,6 @@ fn connect(windows: &Rc<Windows>, app: &AppWindow, reader: &Rc<WindowReader>) {
+     email.on_email_within(|address, room| email_within(&address, room).into());
+     email.on_ensure_body(move |message_id| ensure_body(id, message_id));
+     email.on_retry_images(move || show_again(id));
+-    email.on_show_again(move || show_again(id));
+     email.on_retry_body(move |message_id| {
+         let (Some(windows), Some(reader)) = (registry(), find(id)) else {
+             return;
+diff --git a/src/renderer.rs b/src/renderer.rs
+index e544293239..7cae1f9e0a 100644
+--- a/src/renderer.rs
++++ b/src/renderer.rs
+@@ -220,25 +220,6 @@ pub struct RenderedEmail {
+     pub links: Vec<EmailLink>,
+ }
+ 
+-/// The width a reader needs for a message in a test, which can't be laid out in
+-/// a narrower one.
+-#[cfg(test)]
+-pub(crate) mod needed_width {
+-    use std::cell::Cell;
+-
+-    thread_local! {
+-        static NEEDED: Cell<f32> = const { Cell::new(0.0) };
+-    }
+-
+-    pub(crate) fn set(width: f32) {
+-        NEEDED.set(width);
+-    }
+-
+-    pub(super) fn check(width: f32) {
+-        assert!(width >= NEEDED.get(), "too narrow for the message");
+-    }
+-}
+-
+ #[cfg(test)]
+ impl RenderedEmail {
+     /// Its tiles as one picture, for tests that look at what is painted where.
+@@ -597,8 +578,6 @@ impl GpuEmailRenderer {
+             self.net_provider.clone()
+         };
+         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-            #[cfg(test)]
+-            needed_width::check(f32::from_bits(self.preparation_size.3));
+             prepare_email_html_at_with_font_ctx(
+                 html,
+                 provider,
+@@ -790,7 +769,6 @@ impl GpuEmailRenderer {
+         // still call `teardown_gpu()` explicitly.
+         self.active_document.store(usize::MAX, Ordering::Release);
+         self.email = None;
+-        self.notice = None;
+         self.resource_priorities
+             .lock()
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+@@ -1445,10 +1423,6 @@ impl GpuEmailRenderer {
+         let layouts = self.layout_count;
+         let tiles = self.tile_count;
+         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-            #[cfg(test)]
+-            if self.email.is_some() {
+-                needed_width::check(width);
+-            }
+             let fit = (width, height);
+             let size = layout_size(width, height, scale, self.zoom);
+             let full = layout_size(width, height, scale, 1.0);
+@@ -3499,17 +3473,6 @@ mod tests {
+         );
+     }
+ 
+-    #[test]
+-    fn a_cleared_message_takes_its_notice_along() {
+-        let mut renderer = GpuEmailRenderer::default();
+-        renderer.set_email(
+-            prepare_email_html("<div style='width:5000px;height:10px'>Wide</div>").unwrap(),
+-        );
+-        assert!(renderer.notice.is_some());
+-        renderer.clear();
+-        assert_eq!(renderer.notice, None);
+-    }
+-
+     #[cfg(feature = "gpu-renderer")]
+     #[test]
+     fn replacing_a_document_does_not_teardown_the_shared_gpu_pipeline() {
+diff --git a/src/renderer/quotes/reading.rs b/src/renderer/quotes/reading.rs
+index 841d21d1f8..4b25e82d29 100644
+--- a/src/renderer/quotes/reading.rs
++++ b/src/renderer/quotes/reading.rs
+@@ -453,15 +453,9 @@ impl<'a> Reading<'a> {
+         let mut left = vec![table];
+         while let Some(node) = left.pop().and_then(|id| self.document.get_node(id)) {
+             for &child in &node.children {
+-                let child_node = self.document.get_node(child);
+-                // Text of its own gets a cell around it.
+-                if child_node
+-                    .and_then(Node::text_data)
+-                    .is_some_and(|text| !text.content.trim().is_empty())
+-                {
+-                    cells += 1;
+-                }
+-                let display = child_node
++                let display = self
++                    .document
++                    .get_node(child)
+                     .and_then(Node::primary_styles)
+                     .map(|style| style.clone_display().to_css_string());
+                 match display.as_deref() {
+@@ -578,26 +572,22 @@ impl Visit for Reading<'_> {
+         if inline && style.clone_unicode_bidi() != UnicodeBidi::Normal {
+             add(&mut does, "direction", &direction());
+         }
+-        // The words are read by the element's name.
+-        let renamed = inline != is_inline(name) && name != "br";
+         let mut sign = None;
+         match shown_as.as_str() {
+-            "table-row" | "table-cell" if !in_one_cell => add(&mut does, "display", &shown_as),
+-            "block" | "inline" | "table-row" | "table-cell" | "table-row-group"
+-            | "table-column" | "table-column-group" => {
+-                if renamed {
++            "block" | "inline" => {
++                // The words are read by the element's name.
++                if inline != is_inline(name) && name != "br" {
+                     add(&mut does, "display", &shown_as);
+                 }
+             }
++            "table-row-group" | "table-column" | "table-column-group" => {}
+             "table" => {
+-                if renamed {
+-                    add(&mut does, "display", &shown_as);
+-                }
+                 around.one_cell = self.cells(id) <= 1;
+                 if !around.one_cell {
+                     add(&mut does, "columns", &direction());
+                 }
+             }
++            "table-row" | "table-cell" if in_one_cell => {}
+             "list-item" if is_item(node, &style) => {
+                 let kind = marker(&style.clone_list_style_type().to_css_string());
+                 add(&mut does, "item", &kind);
+diff --git a/src/renderer/quotes/reading_tests.rs b/src/renderer/quotes/reading_tests.rs
+index 98477343cf..8215901256 100644
+--- a/src/renderer/quotes/reading_tests.rs
++++ b/src/renderer/quotes/reading_tests.rs
+@@ -637,18 +637,9 @@ fn a_table_counts_with_its_rows_and_columns() {
+         assert!(!is_quote_of(&other, &earlier), "{other}");
+         assert!(!is_quote_of(&earlier, &other), "{other}");
+     }
+-    // Text in a table without a cell of its own stands beside the cells.
+-    let part =
+-        |display: &str, content: &str| format!("<div style=\"display:{display}\">{content}</div>");
+-    let cell = |words: &str| part("table-cell", words);
+-    let beside = part("table", &format!("Bread{}", cell("2")));
+-    let below = "<p>Bread</p><p>2</p>";
+-    assert!(!is_quote_of(&beside, below));
+-    assert!(!is_quote_of(below, &beside));
+ }
+ 
+-/// What a table's column holds isn't shown, and a word set as a part of a table
+-/// leaves its sentence.
++/// The engine builds a table only from its rows and cells.
+ #[test]
+ fn text_that_gets_no_line_keeps_the_message_whole() {
+     let message = |not: &str| format!("<p>Dear Ana,</p><p>We will {not} come.</p>");
+@@ -671,15 +662,12 @@ fn text_that_gets_no_line_keeps_the_message_whole() {
+              </tbody></table>"
+         )
+     };
+-    let set = table("display:table-column");
++    let set = table("display:table");
+     assert!(!is_quote_of(&set, plain));
+     assert!(!is_quote_of(plain, &set));
+     assert!(!is_quote_of(&set, &set));
+-    // A table in a table shows its text, as a row group does.
+-    for style in ["", "display:table"] {
+-        assert!(is_quote_of(&table(style), plain), "{style}");
+-        assert!(is_quote_of(plain, &table(style)), "{style}");
+-    }
++    assert!(is_quote_of(&table(""), plain));
++    assert!(is_quote_of(plain, &table("")));
+     // Text in every place where it gets a line.
+     let columns = "<table><caption>Prices</caption><colgroup><col width=\"90\"><col></colgroup>\
+         <thead><tr><th>What</th><th>How many</th></tr></thead><tbody><tr><td>Bread</td>\
+diff --git a/src/renderer_input_controller.rs b/src/renderer_input_controller.rs
+index ab4de10bbd..b195ed8634 100644
+--- a/src/renderer_input_controller.rs
++++ b/src/renderer_input_controller.rs
+@@ -81,11 +81,18 @@ pub(super) fn paint_margin_later(host: &ReaderRef, renderer: &Rc<RefCell<GpuEmai
+             if let (Some(host), Some(renderer)) = (reader.upgrade(), weak.upgrade())
+                 && let Err(error) = paint_reader_extent(&host, &renderer, PaintExtent::Everything)
+             {
+-                show_as_text(&host, &renderer, error);
++                show_as_text(&host, error);
+             }
+         });
+ }
+ 
++/// Show a message that couldn't be painted as text.
++fn show_as_text(host: &ReaderRef, error: String) {
++    host.email().set_notice(error.into());
++    host.email().set_reader_mode(false);
++    host.ui().set_text_mode(true);
++}
++
+ /// The window of a reader was hidden, or shows again. A message can have been
+ /// loaded meanwhile. It is fitted to the reader when it is painted, and only
+ /// then are its zoom, its buttons and the frames of its pictures known.
+@@ -104,7 +111,7 @@ pub(super) fn reader_suspended(
+ 
+ fn repaint_reader(host: &ReaderRef, renderer: &Rc<RefCell<GpuEmailRenderer>>, gpu: bool) {
+     if !gpu && let Err(error) = paint_reader(host, renderer) {
+-        show_as_text(host, renderer, error);
++        show_as_text(host, error);
+     }
+     finish_repaint(host, renderer);
+ }
+@@ -113,7 +120,7 @@ fn repaint_reader(host: &ReaderRef, renderer: &Rc<RefCell<GpuEmailRenderer>>, gp
+ fn repaint_scrolled(host: &ReaderRef, renderer: &Rc<RefCell<GpuEmailRenderer>>, gpu: bool) -> bool {
+     let painted = gpu
+         || paint_reader_extent(host, renderer, PaintExtent::ScrollStep)
+-            .map_err(|error| show_as_text(host, renderer, error))
++            .map_err(|error| show_as_text(host, error))
+             .is_ok();
+     finish_repaint(host, renderer);
+     !gpu && painted && needs_scroll_step(renderer)
+diff --git a/tests/reader_hidden_views.rs b/tests/reader_hidden_views.rs
+index 1c585aa366..44e477779d 100644
+--- a/tests/reader_hidden_views.rs
++++ b/tests/reader_hidden_views.rs
+@@ -3,8 +3,7 @@
+ //! holds, so every opened message used to be laid out three more times for
+ //! views nobody looked at.
+ use i_slint_core::accessibility::AccessibleStringProperty;
+-use i_slint_core::item_tree::{ItemRc, ParentItemTraversalMode};
+-use i_slint_core::items::Clip;
++use i_slint_core::item_tree::ItemRc;
+ use i_slint_core::window::WindowInner;
+ use slint::platform::{
+     Platform, WindowAdapter,
+@@ -21,8 +20,6 @@ slint::slint! {
+     import { MailView } from "../ui/views/mail-view.slint";
+     export { EmailReader, ReaderItem } from "../ui/models.slint";
+     export { ReaderUi } from "../ui/reader-ui.slint";
+-    export { MessageSource } from "../ui/message-source.slint";
+-    export { MenuCommands } from "../ui/shortcuts.slint";
+ 
+     export component ReaderHiddenViewsHarness inherits Window {
+         preferred-width: 1200px;
+@@ -153,109 +150,3 @@ fn views_of_a_message_hold_its_text_only_while_shown() {
+     settle();
+     assert!(!plain() && !source() && !paragraph());
+ }
+-
+-/// Whether an element labeled `label` shows: no `visible` of its own or of an
+-/// element around it hides it. Slint makes each such binding a clip.
+-fn labeled_shows(window: &slint::Window, label: &str) -> bool {
+-    let inner = WindowInner::from_pub(window);
+-    ItemRc::new_root(inner.component())
+-        .visit_descendants(|item| {
+-            if item
+-                .accessible_string_property(AccessibleStringProperty::Label)
+-                .as_deref()
+-                != Some(label)
+-            {
+-                return ControlFlow::Continue(());
+-            }
+-            let mut around = Some(item.clone());
+-            while let Some(element) = around {
+-                if let Some(clip) = element.downcast::<Clip>()
+-                    && clip.as_pin_ref().is_visibility_clip()
+-                    && clip.as_pin_ref().clip()
+-                {
+-                    return ControlFlow::Continue(());
+-                }
+-                around = element.parent_item(ParentItemTraversalMode::StopAtPopups);
+-            }
+-            ControlFlow::Break(())
+-        })
+-        .is_some()
+-}
+-
+-#[test]
+-fn a_message_that_cannot_be_drawn_keeps_its_text() {
+-    const RENDERED: &str = "Show rendered email";
+-    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+-    let clock = Rc::new(Cell::new(Duration::ZERO));
+-    slint::platform::set_platform(Box::new(Headless {
+-        window: window.clone(),
+-        clock: clock.clone(),
+-    }))
+-    .unwrap();
+-    let ui = ReaderHiddenViewsHarness::new().unwrap();
+-    ui.global::<MotionSettings>().set_enabled(false);
+-    let reader = ui.global::<ReaderUi>();
+-    reader.set_selected_plain_text(PLAIN.into());
+-    reader.set_selected_source(SOURCE.into());
+-    let email = ui.global::<EmailReader>();
+-    let asked = Rc::new(Cell::new(0));
+-    let counted = asked.clone();
+-    email.on_show_again(move || counted.set(counted.get() + 1));
+-    ui.show().unwrap();
+-    let settle = || {
+-        clock.set(clock.get() + Duration::from_secs(1));
+-        slint::platform::update_timers_and_animations();
+-    };
+-    let plain = || held(ui.window(), AccessibleStringProperty::Value, PLAIN);
+-    let source = || held(ui.window(), AccessibleStringProperty::Value, SOURCE);
+-
+-    // One that is still there to go back to offers that.
+-    reader.set_text_mode(true);
+-    settle();
+-    assert!(plain() && labeled_shows(ui.window(), RENDERED));
+-
+-    email.set_unshown(true);
+-    settle();
+-    assert!(plain());
+-    assert!(
+-        !labeled_shows(ui.window(), RENDERED),
+-        "nothing is behind the text to show"
+-    );
+-
+-    // Find has nothing to look through, and leaves the text.
+-    let menu = ui.global::<MenuCommands>();
+-    menu.set_command("find".into());
+-    menu.set_asked(menu.get_asked() + 1);
+-    settle();
+-    assert!(plain() && !email.get_find_open());
+-
+-    // Its source shows over the text, which is there again after it.
+-    reader.set_source_mode(true);
+-    settle();
+-    assert!(source() && !plain());
+-    reader.set_source_mode(false);
+-    settle();
+-    assert!(plain() && !source());
+-    ui.global::<MessageSource>().set_shown(true);
+-    settle();
+-    assert!(!plain());
+-    ui.global::<MessageSource>().set_shown(false);
+-    settle();
+-    assert!(plain());
+-
+-    // Another width is asked for once, another height not at all.
+-    let size = |width: f32, height: f32| {
+-        ui.window().set_size(slint::LogicalSize::new(width, height));
+-        settle();
+-        settle();
+-    };
+-    size(1200.0, 800.0);
+-    asked.set(0);
+-    size(1200.0, 700.0);
+-    assert_eq!(asked.get(), 0);
+-    size(1000.0, 700.0);
+-    assert_eq!(asked.get(), 1);
+-    email.set_unshown(false);
+-    size(1200.0, 700.0);
+-    assert_eq!(asked.get(), 1, "a message that shows is not loaded again");
+-}
+diff --git a/ui/models.slint b/ui/models.slint
+index 3e99245a75..68b779145b 100644
+--- a/ui/models.slint
++++ b/ui/models.slint
+@@ -1024,10 +1024,6 @@ export global EmailReader {
+     in-out property <string> query;
+     in-out property <string> find-status;
+     in-out property <string> notice;
+-    // The open message can't be shown rendered, so its text shows with the
+-    // notice. A wider or narrower reader may show it, and asks again.
+-    in-out property <bool> unshown: false;
+-    callback show-again();
+     in-out property <bool> find-open: false;
+     changed find-open => {
+         if !self.find-open {
+diff --git a/ui/views/mail-reading-pane.slint b/ui/views/mail-reading-pane.slint
+index 203694fe45..6517d86b88 100644
+--- a/ui/views/mail-reading-pane.slint
++++ b/ui/views/mail-reading-pane.slint
+@@ -1306,9 +1306,9 @@ export component MailReadingPane inherits FocusScope {
+         { id: "message_source", title: @tr("Show message source"), icon: Icons.mail-open, shortcut: Shortcuts.menu-text(Shortcuts.message-source), group: 2 },
+         { id: "plain_text", title: EmailReader.plain-text && EmailReader.html-part ? @tr("Show formatted message") : @tr("View plain text"), icon: EmailReader.plain-text && EmailReader.html-part ? Icons.browser : Icons.file, group: 2, disabled: !EmailReader.html-part },
+         { id: "text_encoding", title: TextEncoding.repaired ? @tr("Undo text encoding repair") : @tr("Repair text encoding"), icon: Icons.languages, group: 2, hidden: root.menu-draft || !TextEncoding.offered, disabled: root.body-missing || TextEncoding.working },
+-        { id: "find", title: @tr("Find in message"), icon: Icons.search, shortcut: Shortcuts.menu-text(Shortcuts.find), group: 2, disabled: root.body-missing || EmailReader.unshown },
++        { id: "find", title: @tr("Find in message"), icon: Icons.search, shortcut: Shortcuts.menu-text(Shortcuts.find), group: 2, disabled: root.body-missing },
+         { id: "original_colors", title: MessageColors.original ? @tr("Use message appearance") : @tr("Show original colors"), icon: Icons.contrast, group: 2 },
+-        { id: "reader_mode", title: EmailReader.reader-mode ? @tr("Show original layout") : @tr("Reader mode"), icon: Icons.book, group: 2, disabled: EmailReader.unshown },
++        { id: "reader_mode", title: EmailReader.reader-mode ? @tr("Show original layout") : @tr("Reader mode"), icon: Icons.book, group: 2 },
+         { id: "translate", title: Translation.state == "shown" || Translation.partial ? @tr("Show original") : Translation.with-google ? @tr("Translate with Google") : @tr("Translate message"), icon: Icons.languages, group: 3, hidden: root.menu-draft },
+         { id: "summarize", title: @tr("Summarize conversation"), icon: Icons.sparkles, group: 3, hidden: root.menu-draft || !AiSummary.offered },
+         { id: "read", title: root.selected_unread ? @tr("Mark as read") : @tr("Mark as unread"), icon: root.selected_unread ? Icons.mail-open : Icons.mail, shortcut: Shortcuts.menu-text(Shortcuts.toggle-read), group: 4, hidden: root.menu-draft || !root.can-mark },
+@@ -1404,9 +1404,6 @@ export component MailReadingPane inherits FocusScope {
+         ? (AppTheme.dark ? AppTheme.dark-surface : AppTheme.light-surface) : root.surface;
+     private property <color> card-edge: ReaderMetrics.paper-card ? ReaderMetrics.paper-card-edge : root.border-subtle;
+     private property <length> thread-item-gap: 6px;
+-    // The text of a message that couldn't be drawn. Its source can show over it,
+-    // and gives way to it again.
+-    private property <bool> text-shown: root.text_mode && !root.source_mode && !MessageSource.shown;
+     private property <bool> alternate-body-active: root.text_mode || root.source_mode || EmailReader.reader-mode || MessageSource.shown;
+     // Whether the body draws the images it shows, which the attachments
+     // then leave out.
+@@ -1604,7 +1601,7 @@ export component MailReadingPane inherits FocusScope {
+     public function focus-content() {
+         if MessageSource.shown { root.message-source-asked += 1; }
+         else if root.source_mode { source-editor.focus(); }
+-        else if root.text-shown { plain-text-editor.focus(); }
++        else if root.text_mode { plain-text-editor.focus(); }
+         else if EmailReader.reader-mode { reader-focus.focus(); }
+         else { email-focus.focus(); }
+     }
+@@ -1647,15 +1644,8 @@ export component MailReadingPane inherits FocusScope {
+         }
+     }
+ 
+-    // Another way to show the message takes the place of its text, unless
+-    // the text is all there is.
+-    function leave-text() {
+-        if !EmailReader.unshown { root.text_mode = false; }
+-    }
+-
+     // The renderer toolbar and the More menu share these.
+     function open-find() {
+-        if EmailReader.unshown { return; }
+         EmailReader.find-open = true;
+         EmailReader.reader-mode = false;
+         root.text_mode = false;
+@@ -1669,7 +1659,6 @@ export component MailReadingPane inherits FocusScope {
+     changed menu-asked => { if root.shown && MenuCommands.command == "find" { root.open-find(); } }
+ 
+     function toggle-reader-mode() {
+-        if EmailReader.unshown { return; }
+         EmailReader.reader-mode = !EmailReader.reader-mode;
+         EmailReader.command("reader-mode");
+         if EmailReader.reader-mode {
+@@ -1759,7 +1748,7 @@ export component MailReadingPane inherits FocusScope {
+     private property <bool> message-source-shown: MessageSource.shown;
+     changed message-source-shown => {
+         if self.message-source-shown {
+-            root.leave-text();
++            root.text_mode = false;
+             root.source_mode = false;
+             EmailReader.reader-mode = false;
+         }
+@@ -2008,21 +1997,11 @@ export component MailReadingPane inherits FocusScope {
+             root.label-editor-open = false;
+         }
+     }
+-    private property <bool> width-pending: false;
+-    changed email-viewport-width => {
+-        root.viewport-pending = true;
+-        root.width-pending = true;
+-        // Such a message is laid out from the start each time, so another try
+-        // waits until the width rests.
+-        if EmailReader.unshown { viewport-timer.restart(); }
+-    }
++    changed email-viewport-width => { root.viewport-pending = true; }
+     changed email-viewport-height => { root.viewport-pending = true; }
+-    viewport-timer := Timer { interval: EmailReader.unshown ? 150ms : 50ms; running: root.viewport-pending; triggered => {
++    Timer { interval: 50ms; running: root.viewport-pending; triggered => {
+         root.viewport-pending = false;
+         if EmailReader.available { root.report-email-scroll(); EmailReader.command("viewport"); }
+-        // The sender's styles for another width may be ones it can draw.
+-        else if EmailReader.unshown && root.width-pending { EmailReader.show-again(); }
+-        root.width-pending = false;
+     } }
+     // Where in the window the pointer last was over the body. The TouchArea's
+     // own position is the one on the message, and it isn't told of the message
+@@ -2270,13 +2249,13 @@ export component MailReadingPane inherits FocusScope {
+                                     root.rendering_info_open = true;
+                                 } else if action == "source" {
+                                     root.source_mode = !root.source_mode;
+-                                    if root.source_mode { root.leave-text(); EmailReader.reader-mode = false; MessageSource.shown = false; }
++                                    if root.source_mode { root.text_mode = false; EmailReader.reader-mode = false; MessageSource.shown = false; }
+                                 } else if action == "message_source" {
+                                     MessageSource.show();
+                                 } else if action == "text_encoding" {
+                                     TextEncoding.change();
+                                 } else if action == "plain_text" {
+-                                    root.leave-text(); root.source_mode = false; EmailReader.reader-mode = false; MessageSource.shown = false;
++                                    root.text_mode = false; root.source_mode = false; EmailReader.reader-mode = false; MessageSource.shown = false;
+                                     EmailReader.command("plain-text");
+                                 } else if action == "find" {
+                                     root.open-find();
+@@ -3128,7 +3107,7 @@ export component MailReadingPane inherits FocusScope {
+                                                 width: root.email-viewport-width * (root.alternate-body-active ? 1 : EmailReader.width-ratio);
+                                                 height: root.message-body-content-height;
+ 
+-                                                if root.text-shown : Rectangle {
++                                                if root.text_mode : Rectangle {
+                                                     width: parent.width; height: parent.height;
+                                                     background: MessageColors.background;
+                                                     accessible-role: none;
+@@ -3428,14 +3407,14 @@ export component MailReadingPane inherits FocusScope {
+                                                 }
+ 
+                                                 plain-text-editor := TextEdit {
+-                                                    visible: root.text-shown;
++                                                    visible: root.text_mode;
+                                                     x: 16px;
+-                                                    y: rendered-button.visible ? rendered-button.y + rendered-button.height + 6px : 16px;
++                                                    y: rendered-button.y + rendered-button.height + 6px;
+                                                     width: parent.width - 32px;
+                                                     height: parent.height - self.y - 16px;
+                                                     // A hidden editor still lays out all of its
+                                                     // text, so it gets the message only when shown.
+-                                                    text: !root.text-shown ? ""
++                                                    text: !root.text_mode ? ""
+                                                         : EmailReader.authored-text != "" ? EmailReader.authored-text : root.selected_plain_text;
+                                                     read-only: true;
+                                                     flat: true;
+@@ -3446,7 +3425,7 @@ export component MailReadingPane inherits FocusScope {
+                                                 // Shown and hidden rather than built when needed, so
+                                                 // the plain text can start below it.
+                                                 rendered-button := Button {
+-                                                    visible: root.text-shown && !EmailReader.unshown;
++                                                    visible: root.text_mode;
+                                                     x: 16px;
+                                                     y: 16px;
+                                                     width: parent.width - 32px;
