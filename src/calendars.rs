@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::theme::color_to_hex;
+use flectar_mail_core::jmap::client::NOT_ALLOWED;
 use flectar_mail_core::models::{CalendarChange, JmapCalendar, JmapCalendars};
 use slint::SharedString;
 
@@ -143,6 +144,11 @@ fn show(
     let calendars = match calendars {
         Ok(calendars) => calendars,
         Err(error) => {
+            let error = if error == NOT_ALLOWED {
+                translated(app, &UiMessage::plain("the server doesn't allow it")).into()
+            } else {
+                error
+            };
             let message = failure(change.as_ref(), error);
             match change {
                 // The step stays open and says why.
@@ -281,6 +287,15 @@ mod tests {
         );
         let read = failure(None, "offline".into());
         assert_eq!(read.key(), "Could not read the calendars: {}");
+        // Why reads on from what failed.
+        let stop = CalendarChange::Subscribe {
+            id: "c1".into(),
+            subscribed: false,
+        };
+        assert_eq!(
+            failure(Some(&stop), "the server doesn't allow it".into()).english(),
+            "Could not stop syncing the calendar: the server doesn't allow it"
+        );
     }
 
     /// A calendar here without a color shows in the one the calendar view
