@@ -6,6 +6,7 @@ use super::{
     Answer, Arguments, Failure, NOT_SHARED, RateLimiter, Scope, SyncReport, message_list,
     random_mark,
 };
+use crate::agents::tools::MAX_SERVER_QUERY_CHARS;
 use flectar_mail_core::{
     Core,
     agent_server_search::{AccountProgress, MAX_PER_ACCOUNT, ServerSearchProblem},
@@ -83,6 +84,11 @@ pub(super) async fn search_mail_server(
     arguments: Arguments<'_>,
 ) -> Result<Answer, Failure> {
     let query = arguments.query()?;
+    if query.chars().count() > MAX_SERVER_QUERY_CHARS {
+        return Err(Failure::Failed(format!(
+            "query can have {MAX_SERVER_QUERY_CHARS} characters at most."
+        )));
+    }
     let account_id = arguments.integer("account_id")?;
     if account_id.is_some_and(|account_id| scope.account(account_id).is_none()) {
         return Err(Failure::Refused(NOT_SHARED.to_owned()));

@@ -1244,6 +1244,26 @@ async fn the_tool_list_tells_agents_when_to_search_the_mail_servers() {
     takes.sort();
     assert_eq!(takes, ["account_id", "cursor", "limit", "query"]);
     assert_eq!(schema["required"], json!(["query"]));
+    assert_eq!(schema["properties"]["query"]["maxLength"], 1_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_search_that_is_too_long_says_how_long_it_can_be() {
+    let server = ImapServer::start().await;
+    let profile = tempfile::tempdir().unwrap();
+    let (_core, mut host) = app_with(profile.path(), &server, &["reader"]).await;
+    // Characters count, not bytes.
+    let longest = "é".repeat(1_000);
+    search(&mut host, json!({ "query": longest })).await;
+    let longer = format!("{longest}é");
+    // Those that are too long are none of the ten in a minute.
+    for _ in 0..10 {
+        let refused = host.call("search_mail_server", json!({ "query": longer }));
+        let refused = refused.await.unwrap_err();
+        assert!(refused.contains("1000 characters at most"), "{refused}");
+    }
+    let found = search(&mut host, json!({ "query": "invoice" })).await;
+    assert_eq!(subjects(&found), ["Old invoice"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

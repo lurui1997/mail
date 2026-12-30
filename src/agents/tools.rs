@@ -24,6 +24,8 @@ pub(crate) const MAX_SUBJECT_CHARS: usize = 998;
 pub(crate) const MAX_DRAFT_CHARS: usize = 100_000;
 /// The longest path or name of a file that a tool takes.
 pub(crate) const MAX_PATH_CHARS: usize = 1024;
+/// The longest search of the mail servers. Some take no longer ones.
+pub(crate) const MAX_SERVER_QUERY_CHARS: usize = 1_000;
 /// What the draft tools tell agents about the files they can attach.
 const ATTACH_RULES: &str = "Only works when the user lets agents attach files. Links, hidden \
 files, files in hidden folders, and the files of Flectar Mail and of the system are refused.";
@@ -417,7 +419,11 @@ fn search_mail_server() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "query": { "type": "string", "minLength": 1 },
+            "query": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_SERVER_QUERY_CHARS,
+            },
             "account_id": { "type": "integer", "description": "Only this account's server." },
             "limit": {
                 "type": "integer",
